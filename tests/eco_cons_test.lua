@@ -197,9 +197,19 @@ Spring = {
     return table.unpack(values)
   end,
   GetTeamRulesParam = function(_, name) return state.rulesParams[name] end,
+  -- as the engine: every unit of the team, the buildings the tests list by def included
   GetTeamUnits = function()
     state.teamUnitCalls = state.teamUnitCalls + 1
-    return state.teamUnits
+    local units, isListed = {}, {}
+    for _, list in ipairs({state.teamUnits, state.teamUnitsByDefs}) do
+      for _, unitID in ipairs(list) do
+        if not isListed[unitID] then
+          isListed[unitID] = true
+          units[#units + 1] = unitID
+        end
+      end
+    end
+    return units
   end,
   GetTeamUnitDefCount = function(_, unitDefID)
     local count = 0
@@ -514,6 +524,39 @@ test('conversion snapshot reads the game rules params and clamps the surplus flo
   assertFalse(api.readConversionSnapshot().available, 'missing mmLevel is unavailable')
 end)
 
+test('an energy shortage is judged by how long the storage covers it, not by how full it is', function()
+  -- {current, storage, pull, income, expense, share, sent, received}
+  local function energyAndMetalNeeds(energy, conversion)
+    initialize()
+    state.rulesParams = conversion
+    state.teamResources.metal = {960, 1000, 94, 2, 94, 0, 0, 0}
+    state.teamResources.energy = energy
+    api.updateResourceNeeds()
+    local _, energyNeed, metalMakerNeed = api.getNeeds()
+    return energyNeed, metalMakerNeed
+  end
+
+  -- game start: no converters, energy 95% full but spent four times faster than it comes in
+  local energyNeed, metalMakerNeed = energyAndMetalNeeds({950, 1000, 260, 45, 260, 0, 0, 0}, {mmLevel = 0.75, mmUse = 0, mmCapacity = 0})
+  assertEqual(energyNeed, 1, 'the storage lasts 4.4 s: energy, urgently')
+  assertEqual(metalMakerNeed, 0, 'and no metal makers, though the storage is above the converters level')
+
+  energyNeed = energyAndMetalNeeds({50, 10000, 500000, 480000, 500000, 0, 0, 0}, {mmLevel = 0.5, mmUse = 0, mmCapacity = 0})
+  assertEqual(energyNeed, 1, 'late game, the same storage lasts milliseconds: urgent too')
+
+  energyNeed = energyAndMetalNeeds({9000, 10000, 1100, 1000, 1100, 0, 0, 0}, {mmLevel = 0.5, mmUse = 0, mmCapacity = 0})
+  assertEqual(energyNeed, 0.5, 'a slow drain from deep storage: wanted, calmly')
+
+  -- the drain is the converters using the surplus: no shortage
+  energyNeed, metalMakerNeed = energyAndMetalNeeds({950, 1000, 300, 200, 300, 0, 0, 0}, {mmLevel = 0.5, mmUse = 150, mmCapacity = 150})
+  assertEqual(energyNeed, 0, 'converters draining the surplus is no reason for energy')
+  assertTrue(metalMakerNeed > 0, 'saturated converters with energy to spare: metal makers')
+
+  state.rulesParams = {}
+  state.teamResources.metal = nil
+  state.teamResources.energy = nil
+end)
+
 test('conversion level nudges are symmetric, bounded, and rounded', function()
   local throttled = {level = 0.5, capacity = 1000, saturated = false}
   assertNear(api.nudgeMetalMakerLevel(throttled, 0.97, false), 0.52, 0.000001, 'full metal raises the floor')
@@ -638,21 +681,22 @@ test('the family the player invested most in is extended, not the most numerous'
   UnitDefs[8] = unitDef({name = 'armfus', energyMake = 1000, canMove = false, cost = 4000, xsize = 6, zsize = 6})
   UnitDefs[12] = unitDef({name = 'armwin', energyMake = 10, canMove = false, cost = 40})
   UnitDefs[10] = unitDef({buildOptions = {8, 12}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
-  initialize({110}, {[110] = 10, [701] = 7, [721] = 12, [722] = 12, [723] = 12})
-  state.teamUnitsByDefs = {701, 721, 722, 723}
+  initialize({110}, {[110] = 10, [701] = 7, [702] = 7, [721] = 12, [722] = 12, [723] = 12})
+  state.teamUnitsByDefs = {701, 702, 721, 722, 723}
   state.health = {}
   for _, unitID in ipairs(state.teamUnitsByDefs) do
     state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
   end
-  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [721] = {100, 0, 0}, [722] = {200, 0, 0}, [723] = {300, 0, 0}}
-  state.openSpots = {['1048,1000'] = true, ['332,0'] = true}
+  -- each cluster has one hole
+  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}, [721] = {100, 0, 0}, [722] = {164, 0, 0}, [723] = {196, 0, 0}}
+  state.openSpots = {['1048,1000'] = true, ['132,0'] = true}
   state.selectedUnits = {}
   api.refreshSelectedUnits()
   state.lastOrder = nil
 
   api.setNeeds(0, 0.95, 0)
   api.placeForNeeds(100)
-  assertEqual(state.lastOrder and state.lastOrder.params[2], -8, 'one fusion outweighs three wind turbines')
+  assertEqual(state.lastOrder and state.lastOrder.params[2], -8, 'two fusions outweigh three wind turbines')
 
   state.lastOrder = nil
   state.openSpots = nil
@@ -665,12 +709,20 @@ end)
 test('a round places as many buildings as the shortfall calls for, each on its own spot', function()
   UnitDefs[7] = unitDef({name = 'corfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
   UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})
-  initialize({110}, {[110] = 10, [701] = 7})
-  state.teamUnitsByDefs = {701}
-  state.health = {[701] = {health = 100, maxHealth = 100, build = 1}}
-  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}}
-  -- open: east of the anchor, and the two spots continuing that row; nothing else
-  state.openSpots = {['1048,1000'] = true, ['1096,1000'] = true, ['1144,1000'] = true}
+  -- two rows of three with the row between them still empty: three holes, nothing else open
+  local defIDs = {[110] = 10}
+  state.teamUnitsByDefs, state.health, state.positions = {}, {}, {[110] = {0, 0, 0}}
+  for _, x in ipairs({1000, 1048, 1096}) do
+    for _, z in ipairs({1000, 1096}) do
+      local unitID = 701 + #state.teamUnitsByDefs
+      state.teamUnitsByDefs[#state.teamUnitsByDefs + 1] = unitID
+      defIDs[unitID] = 7
+      state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+      state.positions[unitID] = {x, 0, z}
+    end
+  end
+  initialize({110}, defIDs)
+  state.openSpots = {['1000,1048'] = true, ['1048,1048'] = true, ['1096,1048'] = true}
   state.selectedUnits = {}
   api.refreshSelectedUnits()
 
@@ -692,9 +744,14 @@ test('a round places as many buildings as the shortfall calls for, each on its o
   api.setNeeds(0, 0.95, 0)
   api.placeForNeeds(100)
   assertEqual(#state.orders, 3, 'only three spots are open, each ordered once')
-  assertEqual(state.orders[1].params[1] .. '@' .. state.orders[1].params[4], '0@1048', 'first touches the anchor')
-  assertEqual(state.orders[2].params[1] .. '@' .. state.orders[2].params[4], '1@1096', 'second continues from the first')
-  assertEqual(state.orders[3].params[1] .. '@' .. state.orders[3].params[4], '2@1144', 'third continues the row')
+  local placed = {}
+  for index, order in ipairs(state.orders) do
+    assertEqual(order.params[1], index - 1, 'each queued behind the one before')
+    placed[order.params[4] .. ',' .. order.params[6]] = true
+  end
+  for _, hole in ipairs({'1000,1048', '1048,1048', '1096,1048'}) do
+    assertTrue(placed[hole] == true, 'the hole at ' .. hole .. ' is filled')
+  end
 
   state.orders = nil
   state.lastOrder = nil
@@ -711,12 +768,12 @@ test('a busy builder is borrowed only when no idle one can place, never off a fr
   UnitDefs[7] = unitDef({name = 'corfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
   UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})
   local function setUp(teamUnits)
-    local defIDs = {[701] = 7}
+    local defIDs = {[701] = 7, [702] = 7}
     for _, unitID in ipairs(teamUnits) do defIDs[unitID] = 10 end
     initialize(teamUnits, defIDs)
-    state.teamUnitsByDefs = {701}
-    state.health = {[701] = {health = 100, maxHealth = 100, build = 1}}
-    state.positions = {[110] = {900, 0, 1000}, [112] = {0, 0, 0}, [113] = {950, 0, 1000}, [701] = {1000, 0, 1000}}
+    state.teamUnitsByDefs = {701, 702}
+    state.health = {[701] = {health = 100, maxHealth = 100, build = 1}, [702] = {health = 100, maxHealth = 100, build = 1}}
+    state.positions = {[110] = {900, 0, 1000}, [112] = {0, 0, 0}, [113] = {950, 0, 1000}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}}
     state.openSpots = {['1048,1000'] = true}
     state.selectedUnits = {}
     api.refreshSelectedUnits()
@@ -759,10 +816,13 @@ test('an acting advisor is waited for briefly, can change the family or call a r
   UnitDefs[12] = unitDef({name = 'corwin', energyMake = 10, canMove = false, cost = 40})
   UnitDefs[10] = unitDef({buildOptions = {7, 12}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})
   local function setUp()
-    initialize({110}, {[110] = 10, [701] = 7, [721] = 12})
-    state.teamUnitsByDefs = {701, 721}
-    state.health = {[701] = {health = 100, maxHealth = 100, build = 1}, [721] = {health = 100, maxHealth = 100, build = 1}}
-    state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [721] = {100, 0, 0}}
+    initialize({110}, {[110] = 10, [701] = 7, [702] = 7, [721] = 12, [722] = 12})
+    state.teamUnitsByDefs = {701, 702, 721, 722}
+    state.health = {}
+    for _, unitID in ipairs(state.teamUnitsByDefs) do
+      state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+    end
+    state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}, [721] = {100, 0, 0}, [722] = {164, 0, 0}}
     state.openSpots = {['1048,1000'] = true, ['132,0'] = true}
     state.selectedUnits = {}
     api.refreshSelectedUnits()
@@ -817,10 +877,11 @@ test('an acting advisor is waited for briefly, can change the family or call a r
   UnitDefs[7], UnitDefs[10], UnitDefs[12] = nil, nil, nil
 end)
 
-test('queued buildings are part of the cluster: a round goes beyond them and never onto them', function()
+test('a queued building belongs to the outline it is part of, and its spot is left to it', function()
   UnitDefs[7] = unitDef({name = 'corfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
   UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})
-  local function setUp(standing, queuedXs, openSpots)
+  UnitDefs[13] = unitDef({name = 'corrad', canMove = false, xsize = 6, zsize = 6})
+  local function setUp(standing, queuedXs, openSpots, queuedDefID)
     local defIDs = {[110] = 10, [112] = 10}
     state.teamUnitsByDefs, state.health, state.positions = {}, {}, {[110] = {900, 0, 1000}, [112] = {0, 0, 0}}
     for index, x in ipairs(standing) do
@@ -833,7 +894,7 @@ test('queued buildings are part of the cluster: a round goes beyond them and nev
     initialize({110, 112}, defIDs)
     state.commands[112] = {}
     for index, x in ipairs(queuedXs) do
-      state.commands[112][index] = {id = -7, params = {x, 0, 1000, 0}, tag = index}
+      state.commands[112][index] = {id = -(queuedDefID or 7), params = {x, 0, 1000, 0}, tag = index}
     end
     state.openSpots = openSpots
     state.selectedUnits = {}
@@ -842,23 +903,108 @@ test('queued buildings are part of the cluster: a round goes beyond them and nev
     api.setNeeds(0, 0.95, 0)
   end
 
-  -- another builder has the next two spots of the row queued; to the engine they are open ground
-  setUp({1000}, {1048, 1096}, {['1048,1000'] = true, ['1096,1000'] = true, ['1144,1000'] = true})
+  -- another builder has a fusion queued two places along from a standing one
+  setUp({1000}, {1096}, {['1048,1000'] = true, ['1144,1000'] = true})
   api.placeForNeeds(100)
   assertEqual(state.lastOrder.unitID, 110, 'the idle builder places, not the one whose queue it is')
-  assertEqual(state.lastOrder.params[4], 1144, 'beyond the end of the queued row')
+  assertEqual(state.lastOrder.params[4], 1048, 'the hole up to the queued one, never past it')
 
-  -- a queued gap between two standing buildings is the only spot the engine calls open on that row
+  -- the gap between two standing fusions is queued with a radar; the other open spot is outside the outline
   local emitted = {}
-  setUp({1000, 1096}, {1048}, {['1048,1000'] = true, ['1000,1048'] = true})
+  setUp({1000, 1096}, {1048}, {['1048,1000'] = true, ['1000,1048'] = true}, 13)
   WG.eco_cons.setDecisionSink(function(kind) emitted[kind] = true end)
   api.placeForNeeds(100)
-  assertEqual(state.lastOrder.params[4] .. ',' .. state.lastOrder.params[6], '1000,1048', 'the queued gap is left to its owner')
+  assertEqual(state.lastOrder, nil, 'nothing placed: the queued gap stays free, the other spot is outside the layout')
   assertTrue(emitted.avoided_queued_spot == true, 'and the log says a queued spot was avoided')
 
   WG.eco_cons.setDecisionSink(nil)
   state.commands[112] = nil
   state.lastOrder = nil
+  state.openSpots = nil
+  state.teamUnitsByDefs = {}
+  state.health = {}
+  state.positions = {}
+  UnitDefs[7], UnitDefs[10], UnitDefs[13] = nil, nil, nil
+end)
+
+test('the hole nearest the middle of a cluster is filled first', function()
+  UnitDefs[7] = unitDef({name = 'corfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
+  UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})
+  -- a row with two holes: one by its middle, one by its west end
+  local defIDs = {[110] = 10}
+  local buildings = {}
+  state.health, state.positions = {}, {[110] = {1000, 0, 900}}
+  for _, x in ipairs({1000, 1096, 1144, 1192, 1288, 1336, 1384}) do
+    local unitID = 700 + #buildings + 1
+    buildings[#buildings + 1] = unitID
+    defIDs[unitID] = 7
+    state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+    state.positions[unitID] = {x, 0, 1000}
+  end
+  initialize({110}, defIDs)
+  state.teamUnitsByDefs = buildings
+  state.openSpots = {['1048,1000'] = true, ['1240,1000'] = true}
+  state.selectedUnits = {}
+  api.refreshSelectedUnits()
+  state.lastOrder = nil
+
+  api.setNeeds(0, 0.95, 0)
+  api.placeForNeeds(100)
+  assertEqual(state.lastOrder.params[4], 1240, 'the hole by the middle, not the one by the end')
+
+  state.lastOrder = nil
+  state.openSpots = nil
+  state.teamUnitsByDefs = {}
+  state.health = {}
+  state.positions = {}
+  UnitDefs[7], UnitDefs[10] = nil, nil
+end)
+
+test('only holes inside a cluster are filled, never by a lone building of the type', function()
+  UnitDefs[7] = unitDef({name = 'corfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
+  UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})
+  -- a 3x3 block with its middle missing, and one fusion on its own far out at (4000, 1000)
+  local defIDs = {[110] = 10, [799] = 7}
+  local buildings = {}
+  state.health, state.positions = {}, {[110] = {1000, 0, 900}, [799] = {4000, 0, 1000}}
+  for _, x in ipairs({1000, 1048, 1096}) do
+    for _, z in ipairs({1000, 1048, 1096}) do
+      if x ~= 1048 or z ~= 1048 then
+        local unitID = 700 + #buildings + 1
+        buildings[#buildings + 1] = unitID
+        defIDs[unitID] = 7
+        state.positions[unitID] = {x, 0, z}
+      end
+    end
+  end
+  buildings[#buildings + 1] = 799
+  local teamUnits = {110}
+  for _, unitID in ipairs(buildings) do
+    teamUnits[#teamUnits + 1] = unitID
+    state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+  end
+  local function setUp(openSpots)
+    initialize(teamUnits, defIDs)
+    state.teamUnitsByDefs = buildings
+    state.openSpots = openSpots
+    state.selectedUnits = {}
+    api.refreshSelectedUnits()
+    state.lastOrder = nil
+    api.setNeeds(0, 0.95, 0)
+  end
+
+  setUp({['4048,1000'] = true, ['1048,1048'] = true})
+  api.placeForNeeds(100)
+  assertEqual(state.lastOrder.params[4] .. ',' .. state.lastOrder.params[6], '1048,1048', 'the hole in the block, not by the lone one')
+
+  local emitted = {}
+  setUp({['4048,1000'] = true})
+  WG.eco_cons.setDecisionSink(function(kind) emitted[kind] = true end)
+  api.placeForNeeds(100)
+  assertEqual(state.lastOrder, nil, 'the only open spot is by the lone one: nothing placed')
+  assertTrue(emitted.noplace_spot == true, 'and the log says no spot was found')
+
+  WG.eco_cons.setDecisionSink(nil)
   state.openSpots = nil
   state.teamUnitsByDefs = {}
   state.health = {}
@@ -871,12 +1017,16 @@ test('a starved need with nothing to assist places the scav version next to the 
   UnitDefs[8] = unitDef({name = 'armfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
   UnitDefs[9] = unitDef({name = 'armfus_scav', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
   UnitDefs[10] = unitDef({buildOptions = {8, 9}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
-  initialize({110, 111, 701, 702}, {[110] = 10, [111] = 10, [701] = 7, [702] = 7})
-  state.teamUnitsByDefs = {701, 702}
-  state.health = {[701] = {health = 100, maxHealth = 100, build = 1}, [702] = {health = 100, maxHealth = 100, build = 1}}
-  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1048, 0, 1000}}
-  state.openSpots = {['1096,1000'] = true}
-  state.featureSpots = {['952,1000'] = true}
+  initialize({110, 111, 701, 702, 704}, {[110] = 10, [111] = 10, [701] = 7, [702] = 7, [704] = 7})
+  state.teamUnitsByDefs = {701, 702, 704}
+  state.health = {}
+  for _, unitID in ipairs(state.teamUnitsByDefs) do
+    state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+  end
+  -- a row of three with a hole each side of the middle one; a wreck lies in the east hole
+  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}, [704] = {1192, 0, 1000}}
+  state.openSpots = {['1048,1000'] = true}
+  state.featureSpots = {['1144,1000'] = true}
   state.selectedUnits = {}
   api.refreshSelectedUnits()
   state.lastOrder = nil
@@ -887,7 +1037,7 @@ test('a starved need with nothing to assist places the scav version next to the 
   assertEqual(order.unitID, 110, 'the free mobile builder gets the order; 111 died and has no position')
   assertEqual(order.cmdID, CMD.INSERT, 'inserted ahead of its queue')
   assertEqual(order.params[2], -9, 'scav version preferred over armfus')
-  assertEqual(order.params[4] .. ',' .. order.params[6], '1096,1000', 'the open spot, not the one with a wreck on it')
+  assertEqual(order.params[4] .. ',' .. order.params[6], '1048,1000', 'the open hole, not the one with a wreck in it')
 
   state.lastOrder = nil
   state.commands[110] = {{id = -9, params = {1096, 0, 1000, 0}, tag = 5}}
@@ -897,10 +1047,10 @@ test('a starved need with nothing to assist places the scav version next to the 
   api.placeForNeeds(600)
   assertEqual(state.lastOrder, nil, 'nor right after: the cooldown runs from when the round was last under way')
 
-  state.teamUnitsByDefs = {701, 702, 703}
+  state.teamUnitsByDefs = {701, 702, 703, 704}
   state.defIDs[703] = 7
   state.health[703] = {health = 10, maxHealth = 100, build = 0.1}
-  state.positions[703] = {1096, 0, 1000}
+  state.positions[703] = {1048, 0, 1000}
   api.setAssignedTargetBuildSpeed({[703] = 1000000})
   assertEqual(#api.getCandidateAlternatives({7}), 0, 'about to finish: no longer an assist candidate')
   api.placeForNeeds(1000)
@@ -908,34 +1058,36 @@ test('a starved need with nothing to assist places the scav version next to the 
   api.setAssignedTargetBuildSpeed({})
 
   api.setNeeds(0, 0.5, 0)
-  state.teamUnitsByDefs = {701, 702}
+  state.teamUnitsByDefs = {701, 702, 704}
   api.placeForNeeds(2000)
   assertEqual(state.lastOrder, nil, 'a moderate need does not place')
 
-  -- a row of 45: the builder stands at the west end, the only open side is at the east end
+  -- a row of 45 with one building missing near the east end; the builder stands at the west end
   state.teamUnitsByDefs = {}
   for i = 1, 45 do
     local unitID = 800 + i
-    state.teamUnitsByDefs[i] = unitID
+    if i ~= 44 then
+      state.teamUnitsByDefs[#state.teamUnitsByDefs + 1] = unitID
+    end
     state.defIDs[unitID] = 7
     state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
     state.positions[unitID] = {1000 + 48 * i, 0, 1000}
   end
   state.positions[110] = {1000, 0, 1000}
-  state.openSpots = {['3208,1000'] = true}
+  state.openSpots = {['3112,1000'] = true}
   api.setNeeds(0, 0.95, 0)
   api.placeForNeeds(2500)
-  assertEqual(state.lastOrder and state.lastOrder.params[4], 3208, 'the open side at the far edge of a long cluster is found')
+  assertEqual(state.lastOrder and state.lastOrder.params[4], 3112, 'a hole near the far end of a long cluster is found')
   state.lastOrder = nil
 
   -- build power: a nano turret next to the existing one, but only while the builders there are busy
   -- and the resources feed more build power than the team has
   UnitDefs[11] = unitDef({name = 'armnanotc', buildSpeed = 200, canAssist = true, canMove = false, isBuilder = true})
   UnitDefs[10].buildOptions = {8, 9, 11}
-  initialize({110}, {[110] = 10, [901] = 11, [902] = 8})
-  state.teamUnitsByDefs = {901}
-  state.health = {[901] = {health = 100, maxHealth = 100, build = 1}}
-  state.positions = {[110] = {5000, 0, 5100}, [901] = {5000, 0, 5000}}
+  initialize({110}, {[110] = 10, [901] = 11, [902] = 8, [903] = 11})
+  state.teamUnitsByDefs = {901, 903}
+  state.health = {[901] = {health = 100, maxHealth = 100, build = 1}, [903] = {health = 100, maxHealth = 100, build = 1}}
+  state.positions = {[110] = {5000, 0, 5100}, [901] = {5000, 0, 5000}, [903] = {5064, 0, 5000}}
   state.openSpots = {['5032,5000'] = true}
   -- 400 build points per second on a fusion costing 0.1 metal and 1 energy per build point
   api.setAssignedTargetBuildSpeed({[902] = 400})

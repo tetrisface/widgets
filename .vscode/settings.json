@@ -10,5 +10,6 @@
   "editor.formatOnSaveMode": "modificationsIfAvailable",
   "[json]": {
     "editor.defaultFormatter": "vscode.json-language-features"
-  }
+  },
+  "stylua.disableVersionCheck": true
 }

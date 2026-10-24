@@ -4,7 +4,7 @@
 
 do
 	local unitDefs = UnitDefs or {}
-	local growthPivotLevel = 15
+	local growthPivotLevel = 10
 	local earlyGrowthFactor = 1.25
 	local lateGrowthFactor = 1.12
 	local efficiencyGainPerLevel = 0.03

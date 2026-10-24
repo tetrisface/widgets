@@ -209,16 +209,9 @@ function widget:Initialize()
 
   for unitDefId, unitDef in pairs(UnitDefs) do
     local radius = UnitDefShieldRadius(unitDef)
-    if unitDef.isBuilding and radius and radius > 0 then
+    -- isBuilding also requires a yardmap, which the T3 and floating shields (and their tweak clones) lack
+    if unitDef.isImmobile and radius and radius > 0 then
       defIdRadius[unitDefId] = radius
-      nDefIds = nDefIds + 1
-      defIds[nDefIds] = unitDefId
-    elseif unitDef.name == 'armgatet3' then
-      defIdRadius[unitDefId] = 710
-      nDefIds = nDefIds + 1
-      defIds[nDefIds] = unitDefId
-    elseif unitDef.name == 'corgatet3' then
-      defIdRadius[unitDefId] = 825
       nDefIds = nDefIds + 1
       defIds[nDefIds] = unitDefId
     end

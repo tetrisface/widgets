@@ -59,6 +59,10 @@ local METAL_LEVEL_FULL = 0.96      -- metal level at which the conversion floor 
 local POWER_NEED_AFFORDABLE_FLOOR = 0.75 -- minimum buildpower priority when eco can afford it
 local STALL_RUNWAY_SECONDS = 2     -- storage empties within this at the current pull == already stalling
 local POWER_RUNWAY_SECONDS = 10    -- no extra build power if a resource empties within this at the current drain
+-- An energy shortage is judged by how long the storage covers it: many seconds early in a game,
+-- milliseconds late, when the flows dwarf the storage.
+local SHORTAGE_URGENT_SECONDS = 5  -- storage lasting this or less: energy need 1
+local SHORTAGE_CALM_SECONDS = 60   -- storage lasting this or more: energy need 0.5
 local TREND_DEADBAND = 0.001       -- |mean(income - expense)| below this fraction of storage per second counts as flat
 
 -- energy conversion (mmLevel is the storage fraction converters may not eat below;
@@ -83,7 +87,7 @@ local MIN_ASSIGN_SECONDS = 1           -- a target its current builders finish s
 -- placement (see "Placement" below)
 local PLACE_NEED = 0.9                 -- a need at or above this with nothing to assist may place a building
 local PLACE_COOLDOWN_FRAMES = 300      -- per eco type, from when a round was last under way: lets what was finished show in the need
-local PLACE_ANCHOR_TRIES = 40          -- outermost anchors tried for an open adjacent spot
+local PLACE_ANCHOR_TRIES = 400         -- anchors tried for an open adjacent spot, innermost first
 local PLACE_BATCH_MAX = 6              -- buildings placed per round at most
 local PLACE_QUEUE_SCAN_DEPTH = 200     -- orders read per builder when collecting what is already queued
 local PLACE_AFFORD_SECONDS = 20        -- a round costs no more metal than is stored plus this much income
@@ -910,6 +914,12 @@ local function recomputePowerNeed(metalSnapshot, energySnapshot)
   powerNeed = math.max(POWER_NEED_AFFORDABLE_FLOOR, Clamp01(metalPressure * energyPressure))
 end
 
+-- Energy wanted for anything but conversion beyond what comes in, per second. Converters shut off
+-- on their own below their level, so energy they use is surplus, not demand.
+local function energyShortfall(energySnapshot, conversion)
+  return math.max(energySnapshot.expenseWanted, energySnapshot.expenseActual) - conversion.use - energySnapshot.supply
+end
+
 local function recomputeEnergyAndMMNeed(metalSnapshot, energySnapshot, conversion)
   energyNeed = 0
   mMMNeed = 0
@@ -919,8 +929,16 @@ local function recomputeEnergyAndMMNeed(metalSnapshot, energySnapshot, conversio
     return
   end
 
+  local shortfall = energyShortfall(energySnapshot, conversion)
+  if shortfall > 0 then
+    -- a real shortage, however full the storage still is; how urgent depends on how long it lasts
+    energyNeed = Interpolate(energySnapshot.current / shortfall, SHORTAGE_URGENT_SECONDS, SHORTAGE_CALM_SECONDS, 1, 0.5)
+    return
+  end
+
   local metalOverflowing = isMetalLeaking or metalSnapshot.isOverflowing
   local energyAboveMMLevel = energySnapshot.level > conversion.floor
+  -- draining above the converters' level without a shortage: the converters are using the surplus
   local energyInvestmentBlocked =
     energySnapshot.isOverflowing or isEnergyLeaking or
     (energyAboveMMLevel and energySnapshot.isLocallyNegative)
@@ -1032,7 +1050,7 @@ local function UpdateResourceNeeds()
     (metalLevel > METAL_LEVEL_HIGH or (regularizedPositiveMetal and metalLevel > METAL_LEVEL_LOW)) and
     (positiveMMLevel or not regularizedNegativeEnergy)
   needEnergy =
-    isEnergyStalling or
+    isEnergyStalling or energyShortfall(energySnapshot, conversionSnapshot) > 0 or
     not (energySnapshot.isOverflowing or isEnergyLeaking or (energyLevel > conversionSnapshot.floor and energySnapshot.isLocallyNegative))
   needMM =
     positiveMMLevel and not metalSnapshot.isOverflowing and
@@ -2037,8 +2055,8 @@ function Placement.queuedFootprints()
   return footprints
 end
 
--- The cluster to extend: the standing buildings plus the queued ones of the same family, so that
--- a round goes to the edge of what the player has planned, not into it.
+-- The family's footprints: the standing buildings plus its queued ones, so a building the player
+-- has queued counts as part of the layout it belongs to.
 function Placement.withQueuedAnchors(anchors, family, queued)
   local isFamilyDef = {}
   for _, unitDefID in ipairs(Placement.familyDefIds[family]) do
@@ -2136,22 +2154,84 @@ function Placement.batchSize(ecoType, unitDef)
   return math.max(1, math.min(PLACE_BATCH_MAX, affordable, math.ceil(shortfall / perBuilding)))
 end
 
--- Up to `count` open spots as {x, y, z, facing, halfX, halfZ}, each touching an anchor or a spot
--- chosen before it, none overlapping another or a queued building. Anchors are footprints and are
--- tried outermost first: inside a packed cluster every side is taken, the open sides are at its edge.
-function Placement.openAdjacentSpots(unitDefID, anchors, count, queued)
-  local centerX, centerZ = 0, 0
-  for i = 1, #anchors do
-    centerX = centerX + anchors[i].x / #anchors
-    centerZ = centerZ + anchors[i].z / #anchors
+-- Footprints grouped into clusters {members, minX, maxX, minZ, maxZ, x, z}, largest first. Two are
+-- in one cluster when the gap between them, along each axis, would hold at most one more of them:
+-- a hole the player left to fill, not the spacing they keep between clusters.
+function Placement.clusters(footprints)
+  local byX, maxReach = {}, 0
+  for i, footprint in ipairs(footprints) do
+    byX[i] = footprint
+    maxReach = math.max(maxReach, 4 * math.max(footprint.halfX, footprint.halfZ))
   end
-  local outermostFirst = {}
-  for i = 1, #anchors do
-    local anchor = anchors[i]
-    local deltaX, deltaZ = anchor.x - centerX, anchor.z - centerZ
-    outermostFirst[i] = {anchor = anchor, distanceSq = deltaX * deltaX + deltaZ * deltaZ}
+  table.sort(byX, function(a, b) return a.x < b.x end)
+
+  local parent = {}
+  for i = 1, #byX do
+    parent[i] = i
   end
-  table.sort(outermostFirst, function(a, b) return a.distanceSq > b.distanceSq end)
+  local function root(i)
+    while parent[i] ~= i do
+      parent[i] = parent[parent[i]]
+      i = parent[i]
+    end
+    return i
+  end
+  for i = 1, #byX do
+    local a = byX[i]
+    for j = i + 1, #byX do
+      local b = byX[j]
+      if b.x - a.x > maxReach then break end
+      local width = 2 * math.min(math.max(a.halfX, a.halfZ), math.max(b.halfX, b.halfZ))
+      local gapX = math.abs(a.x - b.x) - a.halfX - b.halfX
+      local gapZ = math.abs(a.z - b.z) - a.halfZ - b.halfZ
+      if gapX <= width and gapZ <= width then
+        parent[root(j)] = root(i)
+      end
+    end
+  end
+
+  local byRoot, clusters = {}, {}
+  for i, footprint in ipairs(byX) do
+    local cluster = byRoot[root(i)]
+    if not cluster then
+      cluster = {members = {}, minX = math.huge, maxX = -math.huge, minZ = math.huge, maxZ = -math.huge}
+      byRoot[root(i)] = cluster
+      clusters[#clusters + 1] = cluster
+    end
+    cluster.members[#cluster.members + 1] = footprint
+    cluster.minX = math.min(cluster.minX, footprint.x - footprint.halfX)
+    cluster.maxX = math.max(cluster.maxX, footprint.x + footprint.halfX)
+    cluster.minZ = math.min(cluster.minZ, footprint.z - footprint.halfZ)
+    cluster.maxZ = math.max(cluster.maxZ, footprint.z + footprint.halfZ)
+  end
+  for _, cluster in ipairs(clusters) do
+    cluster.x, cluster.z = (cluster.minX + cluster.maxX) / 2, (cluster.minZ + cluster.maxZ) / 2
+  end
+  table.sort(clusters, function(a, b) return #a.members > #b.members end)
+  return clusters
+end
+
+function Placement.footprintKey(x, z)
+  return math.floor(x / 8 + 0.5) .. ':' .. math.floor(z / 8 + 0.5)
+end
+
+-- Up to `count` open spots inside the cluster's outline (the rectangle its members span) as
+-- {x, y, z, facing, halfX, halfZ}, each touching a member or a spot chosen before it, none
+-- overlapping another or a queued building. Holes are filled; the outline is the player's and is
+-- never extended. Members are tried nearest the cluster's middle first.
+function Placement.openAdjacentSpots(unitDefID, cluster, count, queued)
+  local innermostFirst = {}
+  local occupied = {}
+  for i, member in ipairs(cluster.members) do
+    local deltaX, deltaZ = member.x - cluster.x, member.z - cluster.z
+    innermostFirst[i] = {anchor = member, distanceSq = deltaX * deltaX + deltaZ * deltaZ}
+    occupied[Placement.footprintKey(member.x, member.z)] = true
+  end
+  table.sort(innermostFirst, function(a, b) return a.distanceSq < b.distanceSq end)
+  local function isInsideOutline(x, z, halfX, halfZ)
+    return x - halfX >= cluster.minX - 0.5 and x + halfX <= cluster.maxX + 0.5 and
+      z - halfZ >= cluster.minZ - 0.5 and z + halfZ <= cluster.maxZ + 0.5
+  end
 
   local unitDef = UnitDefs[unitDefID]
   local spots = {}
@@ -2167,7 +2247,10 @@ function Placement.openAdjacentSpots(unitDefID, anchors, count, queued)
     local halfX, halfZ = Placement.halfExtents(unitDef, facing)
     for _, position in ipairs(Placement.adjacentPositions(aroundX, aroundZ, aroundHalfX, aroundHalfZ, halfX, halfZ)) do
       local x, z = position[1], position[2]
-      if #spots < count and not overlapsAny(spots, x, z, halfX, halfZ) then
+      -- a member's centre: inside a packed cluster, the test below would only say taken
+      local isFree = #spots < count and isInsideOutline(x, z, halfX, halfZ) and
+        not occupied[Placement.footprintKey(x, z)] and not overlapsAny(spots, x, z, halfX, halfZ)
+      if isFree then
         local y = Spring.GetGroundHeight(x, z)
         local status, blockingFeatureID = Spring.TestBuildOrder(unitDefID, x, y, z, facing)
         if status == BUILD_SPOT_OPEN and not blockingFeatureID then
@@ -2181,12 +2264,12 @@ function Placement.openAdjacentSpots(unitDefID, anchors, count, queued)
     end
   end
 
-  for i = 1, math.min(#outermostFirst, PLACE_ANCHOR_TRIES) do
+  for i = 1, math.min(#innermostFirst, PLACE_ANCHOR_TRIES) do
     if #spots >= count then break end
-    local anchor = outermostFirst[i].anchor
+    local anchor = innermostFirst[i].anchor
     takeOpenSpotsAround(anchor.x, anchor.z, anchor.halfX, anchor.halfZ, anchor.facing)
   end
-  -- still short: grow outward from the spots chosen so far
+  -- still short: continue from the spots chosen so far, still inside the outline
   local grownFrom = 1
   while #spots < count and grownFrom <= #spots do
     local spot = spots[grownFrom]
@@ -2213,7 +2296,13 @@ function Placement.PlaceOne(ecoType, gameFrame, advisedFamily)
   end
   -- read the queues only now that a builder is found: it is the costly part of a round
   local queued = Placement.queuedFootprints()
-  local spots = Placement.openAdjacentSpots(unitDefID, Placement.withQueuedAnchors(anchors, family, queued), wanted, queued)
+  local spots = {}
+  for _, cluster in ipairs(Placement.clusters(Placement.withQueuedAnchors(anchors, family, queued))) do
+    -- a lone building's outline is itself: nothing to fill, and its spacing is kept
+    if #spots == 0 and #cluster.members > 1 then
+      spots = Placement.openAdjacentSpots(unitDefID, cluster, wanted, queued)
+    end
+  end
   if #spots == 0 then return emitDecision('noplace_spot') end
   if #spots < wanted then emitDecision('short_of_spots') end
 

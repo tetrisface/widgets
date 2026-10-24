@@ -56,71 +56,6 @@ local cX, cY
 
 -- local DAMAGE_PERIOD, weaponInfo = VFS.Include('LuaRules/Configs/area_damage_defs.lua', nil, VFS.RAW_FIRST)
 
-local pplants = {
-  ["aafus"] = true,
-  ["afusionplant"] = true,
-  ["amgeo"] = true,
-  ["armadvsol"] = true,
-  ["armckfus"] = true,
-  ["armfor"] = true,
-  ["armfus"] = true,
-  ["armgeo"] = true,
-  ["armgmm"] = true,
-  ["armsolar"] = true,
-  ["armtide"] = true,
-  ["armuwfus"] = true,
-  ["armuwfus1"] = true,
-  ["armwin"] = true,
-  ["cafus"] = true,
-  ["cfusionplant"] = true,
-  ["cmgeo"] = true,
-  ["coradvsol"] = true,
-  ["corbhmth"] = true,
-  ["corbhmth1"] = true,
-  ["corfus"] = true,
-  ["corgeo"] = true,
-  ["corsfus"] = true,
-  ["corsolar"] = true,
-  ["cortide"] = true,
-  ["coruwfus"] = true,
-  ["corwin"] = true,
-  ["crnns"] = true,
-  ["tlladvsolar"] = true,
-  ["tllatidal"] = true,
-  ["tllcoldfus"] = true,
-  ["tllgeo"] = true,
-  ["tllmedfusion"] = true,
-  ["tllmegacoldfus"] = true,
-  ["tllmohogeo"] = true,
-  ["tllsolar"] = true,
-  ["tllsolarns"] = true,
-  ["tlltide"] = true,
-  ["tlluwfusion"] = true,
-  ["tllwindtrap"] = true,
-  ["tllawindtrap"] = true,
-  ["corawin"] = true,
-  ["armawin"] = true,
-  ["coratidal"] = true,
-  ["armatidal"] = true,
-  ["armlightfus"] = true,
-  ["armuwlightfus"] = true,
-  ["corlightfus"] = true,
-  ["coruwlightfus"] = true,
-  ["armgen"] = true,
-  ["corgen"] = true,
-  ["tllgen"] = true,
-  ["tllgen"] = true,
-  ["corgeo_mini"] = true,
-  ["armgeo_mini"] = true,
-  ["tllgeo_mini"] = true,
-  ["armsolar"] = true,
-  ["corsolar"] = true,
-  ["crnns"] = true,
-  ["tllsolar"] = true,
-  ["tllsolarns"] = true,
-  ["tlladvsolar"] = true,
-}
-
 local update = 1.5
 local uDefID
 ------------------------------------------------------------------------------------
@@ -358,6 +293,16 @@ local function getMexPlacementCoords()
   return x, z
 end
 
+-- Tooltip text is unreliable here: a tweakdefs `description` replaces the internal name the engine tooltip carries.
+local function getHoveredUnitDefID()
+  local mx, my = spGetMouseState()
+  local kind, unitID = TraceScreenRay(mx, my)
+  if kind ~= 'unit' then
+    return nil
+  end
+  return Spring.GetUnitDefID(unitID)
+end
+
 local function getAverageMexOutput(uDef)
   local rsf = WG and WG['resource_spot_finder']
   if not rsf or not rsf.metalSpotsList or #rsf.metalSpotsList == 0 then
@@ -419,6 +364,25 @@ local function getMetalExtractorOutput(uDef)
   end
 
   return 0, (uDef.energyUpkeep and uDef.energyUpkeep > 0) and uDef.energyUpkeep or 0
+end
+
+-- round the total once, then split, so the parts always agree: 59.6 -> "60 sec (1 min 0 sec)"
+local function formatDuration(seconds)
+  local total = floor(seconds + 0.5)
+  return format('%i sec (%i min %i sec)', total, floor(total / 60), total % 60)
+end
+
+-- flat production (a negative upkeep is production), plus tidal and the map's average wind
+local function getAverageEnergyOut(uDef)
+  local mult = tonumber(uDef.customParams and uDef.customParams.energymultiplier) or 1
+  local out = uDef.energyUpkeep < 0 and -uDef.energyUpkeep or uDef.energyMake
+  if uDef.tidalGenerator > 0 and tidalStrength > 0 then
+    out = out + tidalStrength * mult
+  end
+  if uDef.windGenerator > 0 then
+    out = out + (min(windMin, uDef.windGenerator) + min(windMax, uDef.windGenerator)) / 2 * mult
+  end
+  return out
 end
 
 buildUnitDefLookups()
@@ -568,8 +532,13 @@ function widget:Update(deltaTime)
   end
 
   timeCounter = 0
+  uDefID = getHoveredUnitDefID()
+  if uDefID then
+    return
+  end
+
+  -- fallback for hovers the world trace misses, e.g. units on the minimap
   local text = Spring.GetCurrentTooltip()
-  uDefID = nil
   if text and text ~= '' then
     local i = string.find(text, 'Pos', 1, true)
     if i ~= 1 then
@@ -657,38 +626,14 @@ function widget:DrawScreen()
 
   -- local metalMake, metalUse, energyMake, energyUse = GetUnitResources(unitID)
 
-  local energyUpkeepMake = 0
-  if uDef.energyUpkeep < 0 then
-    energyUpkeepMake = -uDef.energyUpkeep
-  else
-    energyUpkeepMake = uDef.energyMake
-  end
+  local avgEnergyOut = getAverageEnergyOut(uDef)
 
-  if pplants[uDef.name] then
+  if avgEnergyOut > 0 then
     -- Powerplants
     DrawText(orange .. "Powerplant properties", '')
     DrawText("CR is metal maker conversion rate", '')
 
-    local totalEOut = energyUpkeepMake
-
-    if (uDef.tidalGenerator > 0 and tidalStrength > 0) then
-      local mult = 1 -- DEFAULT
-      if uDef.customParams then
-        mult = uDef.customParams.energymultiplier or mult
-      end
-      totalEOut = totalEOut + (tidalStrength * mult)
-    end
-
-    if (uDef.windGenerator > 0) then
-      local mult = 1 -- DEFAULT
-      if uDef.customParams then
-        mult = uDef.customParams.energymultiplier or mult
-      end
-
-      local unitWindMin = math.min(windMin, uDef.windGenerator)
-      local unitWindMax = math.min(windMax, uDef.windGenerator)
-      totalEOut = totalEOut + (((unitWindMin + unitWindMax) / 2) * mult)
-    end
+    local totalEOut = avgEnergyOut
 
     DrawText("Avg. E-Out.:", totalEOut)
     DrawText("M-Cost.:", uDef.metalCost)
@@ -700,70 +645,46 @@ function widget:DrawScreen()
     cY = cY - fontSize
   end
 
-  local unitFilter = not (#uDef.weapons > 0) or uDef.isBuilding or pplants[uDef.name]
-  if unitFilter then
-    if ((uDef.extractsMetal and uDef.extractsMetal > 0) or metalOut > 0 or (energyConvCapacity and energyConvCapacity > 0) or (energyUpkeepMake and energyUpkeepMake > 0) or (uDef.tidalGenerator and uDef.tidalGenerator > 0) or (uDef.windGenerator and uDef.windGenerator > 0)) then
-      -- Powerplants
-      --DrawText(metalColor .. "Total metal generation efficiency", '')
-      DrawText(white .. "Estimated time of recovering 100% of cost:", '')
+  -- any unit with resource output qualifies, armed or mobile ones too (e.g. a shield that makes energy)
+  if ((uDef.extractsMetal and uDef.extractsMetal > 0) or metalOut > 0 or (energyConvCapacity and energyConvCapacity > 0) or avgEnergyOut > 0 or uDef.tidalGenerator > 0 or uDef.windGenerator > 0) then
+    --DrawText(metalColor .. "Total metal generation efficiency", '')
+    DrawText(white .. "Estimated time of recovering 100% of cost:", '')
 
-      local totalMOut = metalOut
-      if energyConvCapacity and energyConvCapacity > 0 and energyConvEfficiency then
-        totalMOut = metalOut + energyConvCapacity * energyConvEfficiency
-      end
-      local totalEOut = energyUpkeepMake
-
-      if mexMetalInc > 0 then
-        totalMOut = totalMOut + mexMetalInc
-        totalEOut = totalEOut - mexEnergyOut
-      end
-
-      if (uDef.tidalGenerator > 0 and tidalStrength > 0) then
-        local mult = 1 -- DEFAULT
-        if uDef.customParams then
-          mult = uDef.customParams.energymultiplier or mult
-        end
-
-        totalEOut = totalEOut + tidalStrength * mult
-      end
-
-      if (uDef.windGenerator > 0) then
-        local mult = 1 -- DEFAULT
-        if uDef.customParams then
-          mult = uDef.customParams.energymultiplier or mult
-        end
-
-        local unitWindMin = math.min(windMin, uDef.windGenerator)
-        local unitWindMax = math.min(windMax, uDef.windGenerator)
-        totalEOut = totalEOut + ((unitWindMin + unitWindMax) / 2) * mult
-      end
-
-      -- Calculate total metal equivalent output (metal directly + energy converted to metal)
-      local totalMetalEquivalentOut
-      local totalMetalEquivalentOutCurrent
-      if energyConvCapacity and energyConvCapacity > 0 then
-        totalMetalEquivalentOut = totalMOut
-        totalMetalEquivalentOutCurrent = totalMOut
-      else
-        totalMetalEquivalentOut = totalMOut + (totalEOut * avgCR)
-        totalMetalEquivalentOutCurrent = totalMOut + (totalEOut * curAvgEffi)
-      end
-      
-      if (totalMetalEquivalentOut > 0) then
-        local avgSec = (uDef.metalCost + uDef.energyCost * avgCR) / totalMetalEquivalentOut
-        local currSec = (uDef.metalCost + uDef.energyCost * curAvgEffi) / totalMetalEquivalentOutCurrent
-
-        DrawText('Average: ', format('%i sec (%i min %i sec)', avgSec, avgSec / 60, avgSec % 60))
-        if (curAvgEffi > 0) then
-          DrawText('Current: ', format('%i sec (%i min %i sec)', currSec, currSec / 60, currSec % 60))
-        end
-      else
-        DrawText('Average: ', "Unknown")
-      end
-      cY = cY - fontSize
+    local totalMOut = metalOut
+    if energyConvCapacity and energyConvCapacity > 0 and energyConvEfficiency then
+      totalMOut = metalOut + energyConvCapacity * energyConvEfficiency
     end
+    local totalEOut = avgEnergyOut
+
+    if mexMetalInc > 0 then
+      totalMOut = totalMOut + mexMetalInc
+      totalEOut = totalEOut - mexEnergyOut
+    end
+
+    -- Calculate total metal equivalent output (metal directly + energy converted to metal)
+    local totalMetalEquivalentOut
+    local totalMetalEquivalentOutCurrent
+    if energyConvCapacity and energyConvCapacity > 0 then
+      totalMetalEquivalentOut = totalMOut
+      totalMetalEquivalentOutCurrent = totalMOut
+    else
+      totalMetalEquivalentOut = totalMOut + (totalEOut * avgCR)
+      totalMetalEquivalentOutCurrent = totalMOut + (totalEOut * curAvgEffi)
+    end
+
+    if (totalMetalEquivalentOut > 0) then
+      local avgSec = (uDef.metalCost + uDef.energyCost * avgCR) / totalMetalEquivalentOut
+      local currSec = (uDef.metalCost + uDef.energyCost * curAvgEffi) / totalMetalEquivalentOutCurrent
+
+      DrawText('Average: ', formatDuration(avgSec))
+      if (curAvgEffi > 0) then
+        DrawText('Current: ', formatDuration(currSec))
+      end
+    else
+      DrawText('Average: ', "Unknown")
+    end
+    cY = cY - fontSize
   end
-  -- end
 
   ------------------------------------------------------------------------------------
   -- Generic information, cost, move, class
