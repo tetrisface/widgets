@@ -2,8 +2,9 @@
 -- Placement verdict: what a planned building newly dooms, and whether an
 -- existing chain dooms it. Always evaluated in planned mode. Base cascades
 -- (without the subject) are memoised per graph version and shared across
--- cells; a caller may pass a budget predicate, in which case the result can
--- come back partial and the next call continues from the memo.
+-- cells. A caller may pass a budget predicate; the result then comes back
+-- partial with a `resume` continuation that carries the components and the
+-- subject's own cascades forward instead of recomputing them.
 
 local Placement = {}
 Placement.__index = Placement
@@ -28,6 +29,14 @@ local function sortedList(set)
 	return list
 end
 
+local function copyList(list)
+	local copy = {}
+	for i = 1, #list do
+		copy[i] = list[i]
+	end
+	return copy
+end
+
 local function verdictOf(certainCount, possibleCount, doomed)
 	if certainCount > 0 then
 		return 'red'
@@ -43,7 +52,7 @@ end
 
 -- Cascade state of one trigger without the subject. Returns nil when it is
 -- not memoised and the budget says stop; at least one state is computed per
--- evaluation so a tight budget still makes progress.
+-- call so a tight budget still makes progress.
 local function baseState(self, rep, tier, context, budget)
 	if self.memoVersion ~= self.graph.version then
 		self.memo = {}
@@ -63,22 +72,83 @@ local function baseState(self, rep, tier, context, budget)
 	return state
 end
 
--- The subject must be detached from graph.nodes when this runs; its own
--- out/inn/dir tables describe how it connects.
-local function evaluateDetached(self, subject, context, shouldStop)
+-- Everything about one evaluation that does not depend on the budget: the
+-- trigger components and the subject's own cascades. The subject must be
+-- detached from graph.nodes on entry and is left detached.
+local function newContext(self, subject, context, isNode)
 	local graph, cascade = self.graph, self.cascade
-	local subjectKey = subject.key
 	local startKeys = {}
 	for key in pairs(subject.inn) do
 		startKeys[key] = true
 	end
-	local comps = cascade.components(graph, startKeys, 'planned')
+	local ctx = {
+		subject = subject,
+		context = context,
+		isNode = isNode,
+		version = graph.version,
+		comps = cascade.components(graph, startKeys, 'planned'),
+		base = {},
+		processed = 0,
+		newly = { certain = {}, possible = {} },
+		doomed = false,
+		doomedCertain = false,
+		triggers = {},
+		triggerMembers = {},
+	}
+	graph:attachGhost(subject)
+	for _, tier in ipairs(TIERS) do
+		for key in pairs(cascade.run(graph, { [subject.key] = true }, 'planned', tier)) do
+			ctx.newly[tier][key] = true
+		end
+	end
+	graph:detachGhost(subject)
+	return ctx
+end
+
+local advance
+
+local function buildResult(self, ctx, partial)
+	local certainSet, possibleSet = {}, {}
+	for key in pairs(ctx.newly.certain) do
+		certainSet[key] = true
+	end
+	for key in pairs(ctx.newly.possible) do
+		if not certainSet[key] then
+			possibleSet[key] = true
+		end
+	end
+	local certain, possible = sortedList(certainSet), sortedList(possibleSet)
+	local result = {
+		verdict = verdictOf(#certain, #possible, ctx.doomed),
+		certain = certain,
+		possible = possible,
+		certainCount = #certain,
+		possibleCount = #possible,
+		doomed = ctx.doomed,
+		doomedCertain = ctx.doomedCertain,
+		triggers = copyList(ctx.triggers),
+		triggerMembers = copyList(ctx.triggerMembers),
+		partial = partial,
+	}
+	if partial then
+		result.resume = function(shouldStop)
+			return self:resumeContext(ctx, shouldStop)
+		end
+	end
+	return result
+end
+
+-- Processes as many trigger components as the budget allows. The subject
+-- must be detached on entry and is left detached.
+advance = function(self, ctx, shouldStop)
+	local graph, cascade = self.graph, self.cascade
 	local budget = { shouldStop = shouldStop, computed = 0 }
-	local base, processed, partial = {}, 0, false
-	for i, comp in ipairs(comps) do
+	local first = ctx.processed + 1
+	local last, partial = ctx.processed, false
+	for i = first, #ctx.comps do
 		local states = {}
 		for _, tier in ipairs(TIERS) do
-			states[tier] = baseState(self, comp.rep, tier, context, budget)
+			states[tier] = baseState(self, ctx.comps[i].rep, tier, ctx.context, budget)
 			if not states[tier] then
 				partial = true
 				break
@@ -87,62 +157,58 @@ local function evaluateDetached(self, subject, context, shouldStop)
 		if partial then
 			break
 		end
-		base[i] = states
-		processed = i
+		ctx.base[i] = states
+		last = i
 	end
+	if last >= first then
+		graph:attachGhost(ctx.subject)
+		for i = first, last do
+			local comp = ctx.comps[i]
+			local dooms = false
+			for _, tier in ipairs(TIERS) do
+				local newlyDead, died = cascade.extend(graph, ctx.base[i][tier], ctx.subject.key)
+				if died then
+					dooms = true
+					ctx.doomed = true
+					ctx.doomedCertain = ctx.doomedCertain or tier == 'certain'
+				end
+				for key in pairs(newlyDead) do
+					ctx.newly[tier][key] = true
+				end
+			end
+			if dooms then
+				ctx.triggers[#ctx.triggers + 1] = comp.rep
+				for _, member in ipairs(comp.members) do
+					ctx.triggerMembers[#ctx.triggerMembers + 1] = member
+				end
+			end
+		end
+		graph:detachGhost(ctx.subject)
+	end
+	ctx.processed = last
+	return buildResult(self, ctx, partial)
+end
 
-	graph:attachGhost(subject)
-	local newly = { certain = {}, possible = {} }
-	for _, tier in ipairs(TIERS) do
-		for key in pairs(cascade.run(graph, { [subjectKey] = true }, 'planned', tier)) do
-			newly[tier][key] = true
+function Placement:resumeContext(ctx, shouldStop)
+	local subject = ctx.subject
+	if ctx.isNode then
+		if self.graph.nodes[subject.key] ~= subject then
+			return nil
 		end
+		self.graph:detachGhost(subject)
 	end
-	local doomed, doomedCertain = false, false
-	local triggers, triggerMembers = {}, {}
-	for i = 1, processed do
-		local comp = comps[i]
-		local dooms = false
-		for _, tier in ipairs(TIERS) do
-			local newlyDead, died = cascade.extend(graph, base[i][tier], subjectKey)
-			if died then
-				dooms = true
-				doomed = true
-				doomedCertain = doomedCertain or tier == 'certain'
-			end
-			for key in pairs(newlyDead) do
-				newly[tier][key] = true
-			end
-		end
-		if dooms then
-			triggers[#triggers + 1] = comp.rep
-			for _, member in ipairs(comp.members) do
-				triggerMembers[#triggerMembers + 1] = member
-			end
-		end
+	if ctx.version ~= self.graph.version then
+		ctx = newContext(self, subject, ctx.context, ctx.isNode)
 	end
-	graph:detachGhost(subject)
-
-	for key in pairs(newly.certain) do
-		newly.possible[key] = nil
+	local result = advance(self, ctx, shouldStop)
+	if ctx.isNode then
+		self.graph:attachGhost(subject)
 	end
-	local certain, possible = sortedList(newly.certain), sortedList(newly.possible)
-	return {
-		verdict = verdictOf(#certain, #possible, doomed),
-		certain = certain,
-		possible = possible,
-		certainCount = #certain,
-		possibleCount = #possible,
-		doomed = doomed,
-		doomedCertain = doomedCertain,
-		triggers = triggers,
-		triggerMembers = triggerMembers,
-		partial = partial,
-	}
+	return result
 end
 
 function Placement:evaluate(ghost, shouldStop)
-	return evaluateDetached(self, ghost, '', shouldStop)
+	return advance(self, newContext(self, ghost, '', false), shouldStop)
 end
 
 -- A registered node evaluated as if it were being placed. Its base states
@@ -154,7 +220,7 @@ function Placement:evaluateNode(key, shouldStop)
 		return nil
 	end
 	self.graph:detachGhost(node)
-	local result = evaluateDetached(self, node, 'without:' .. tostring(key) .. ':', shouldStop)
+	local result = advance(self, newContext(self, node, 'without:' .. tostring(key) .. ':', true), shouldStop)
 	self.graph:attachGhost(node)
 	return result
 end

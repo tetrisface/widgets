@@ -394,6 +394,19 @@ local finished = evb:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0), function() return
 falsy(finished.partial, 'second call completes')
 local single = Placement.new(g8, Cascade):evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
 eq(finished.verdict, single.verdict, 'budgeted result equals the single-shot verdict'); eq(#finished.triggers, #single.triggers, 'same triggers')
+-- a partial result carries a continuation that finishes without redoing the components or the own cascades
+local runsA = 0
+local countingA = setmetatable({ run = function(...) runsA = runsA + 1; return Cascade.run(...) end }, { __index = Cascade })
+local evA = Placement.new(g8, countingA)
+local partialA = evA:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0), function() return true end)
+truthy(partialA.partial and partialA.resume, 'partial result offers resume')
+local resumed = partialA.resume(function() return false end)
+falsy(resumed.partial, 'resume completes'); eq(resumed.verdict, single.verdict, 'resumed verdict matches'); eq(#resumed.triggers, #single.triggers, 'resumed triggers match')
+local runsB = 0
+local countingB = setmetatable({ run = function(...) runsB = runsB + 1; return Cascade.run(...) end }, { __index = Cascade })
+Placement.new(g8, countingB):evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
+eq(runsA, runsB, 'partial plus resume does the same work as one shot')
+eq(g8.nodes.ghost, nil, 'ghost detached after resume')
 -- evaluateNode is repeatable on one evaluator, can be budgeted, and does not disturb later ghost evaluations
 local evn = Placement.new(g8, Cascade)
 local first = evn:evaluateNode(3)
@@ -625,6 +638,17 @@ eq(state.placement.result.verdict, 'red', 'afus ghost between the fusions is red
 mousePos = nil
 updates(1)
 eq(state.placement.result, nil, 'cursor off the map clears the result'); eq(state.renderer.count, 0, 'instances cleared')
+-- with no time budget the verdict arrives partial and is resumed over the next updates
+widget._config.placementBudgetMs = 0
+state.graph.version = state.graph.version + 1
+mousePos = { 0, 0, 0 }
+updates(1)
+truthy(state.placement.result.partial, 'first update gives a partial verdict'); eq(state.placement.result.verdict, 'red', 'own cascade already red')
+updates(6)
+falsy(state.placement.result.partial, 'later updates complete the verdict'); eq(state.placement.result.verdict, 'red', 'completed verdict')
+widget._config.placementBudgetMs = 2
+mousePos = nil
+updates(1)
 activeCommand = nil
 wapi._cbs.added[1]('2_300_0', { unitDefId = AFUS, teamId = 1, positionX = 300, positionY = 0, positionZ = 0, rotation = 0 })
 updates(5)

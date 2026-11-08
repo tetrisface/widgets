@@ -60,6 +60,7 @@ local state = {
 	scanCo = nil,
 	pending = {},
 	pendingSet = {},
+	pendingResume = {},
 	placement = { cell = nil, result = nil, ghost = nil },
 	cache = { version = nil, results = {} },
 	hover = { key = nil, since = 0 },
@@ -78,6 +79,7 @@ local state = {
 	stats = { placementMs = 0, workerMs = 0 },
 }
 widget._state = state
+widget._config = Config
 
 local function now()
 	return Spring.DiffTimers(Spring.GetTimer(), state.startTimer)
@@ -133,6 +135,7 @@ end
 
 local function clearPending(key)
 	state.pendingSet[key] = nil
+	state.pendingResume[key] = nil
 end
 
 local function nextPending()
@@ -152,11 +155,19 @@ end
 
 local function evaluatePending(key)
 	local node = state.graph.nodes[key]
+	local resume = state.pendingResume[key]
+	state.pendingResume[key] = nil
 	if not node or node.team == myTeam then
 		return
 	end
-	local result = state.evaluator:evaluateNode(key, workerExhausted)
+	local result
+	if resume then
+		result = resume(workerExhausted)
+	else
+		result = state.evaluator:evaluateNode(key, workerExhausted)
+	end
 	if result and result.partial then
+		state.pendingResume[key] = result.resume
 		queueNotify(key)
 		return
 	end
@@ -340,8 +351,16 @@ local function cachedEvaluation(cell, defID, bx, by, bz, facing)
 	local function budgetSpent()
 		return Spring.DiffTimers(Spring.GetTimer(), t0, true) >= Config.placementBudgetMs
 	end
-	local ghost = state.graph:ghost(defID, bx, by, bz, facing, myTeam)
-	cached = { result = state.evaluator:evaluate(ghost, budgetSpent), ghost = ghost }
+	local current = state.placement
+	local ghost, result
+	if current.cell == cell and current.result and current.result.resume then
+		ghost = current.ghost
+		result = current.result.resume(budgetSpent)
+	else
+		ghost = state.graph:ghost(defID, bx, by, bz, facing, myTeam)
+		result = state.evaluator:evaluate(ghost, budgetSpent)
+	end
+	cached = { result = result, ghost = ghost }
 	state.stats.placementMs = Spring.DiffTimers(Spring.GetTimer(), t0, true)
 	-- a partial verdict is shown but not cached, so the next Update continues it from the memo
 	if not cached.result.partial then
