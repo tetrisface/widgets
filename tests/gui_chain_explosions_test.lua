@@ -246,6 +246,61 @@ local count = 0
 for _ in g:neighbours(0, 0) do count = count + 1 end
 eq(count, 3, 'neighbours in the surrounding cells')
 
+-- cascade ----------------------------------------------------------------
+
+section('cascade')
+local Cascade = dofile('Widgets/gui_chain_explosions/include/cascade.lua')
+local function count(set)
+	local n = 0
+	for _ in pairs(set) do n = n + 1 end
+	return n
+end
+-- an advanced fusion at the origin with fusions 96 away: each face is 48 from the afus box, 2650 * (240.001 - 48) / 240.001 = 2120 per fusion
+local function afusBase(fusionPositions)
+	local u = { [1] = { defID = AFUS, team = 0, x = 0, y = 0, z = 0 } }
+	for i, p in ipairs(fusionPositions) do
+		u[i + 1] = { defID = FUSION, team = 0, x = p[1], y = 0, z = p[2] }
+	end
+	local gg = Graph.new(defs, fakeEngine(u))
+	for k in pairs(u) do gg:addUnit(k, true) end
+	return gg
+end
+local g2 = afusBase({ { 96, 0 }, { -96, 0 } })
+eq(count(Cascade.run(g2, { [2] = true }, 'now', 'certain')), 0, 'one fusion kills nothing: 2120 < 7900')
+eq(Cascade.run(g2, { [2] = true, [3] = true }, 'now', 'certain')[1], nil, 'two fusions certain 4240 < 7900')
+eq(Cascade.run(g2, { [2] = true, [3] = true }, 'now', 'possible')[1], nil, 'two fusions possible 6360 < 7900')
+local g3 = afusBase({ { 96, 0 }, { -96, 0 }, { 0, 96 } })
+eq(Cascade.run(g3, { [2] = true, [3] = true, [4] = true }, 'now', 'certain')[1], nil, 'three fusions certain 6360 < 7900')
+truthy(Cascade.run(g3, { [2] = true, [3] = true, [4] = true }, 'now', 'possible')[1], 'three fusions possible up to 10600 >= 7900')
+local dead = Cascade.run(g3, { [1] = true }, 'now', 'certain')
+truthy(dead[2] and dead[3] and dead[4], 'the afus certainly kills every fusion')
+eq(dead[1], nil, 'seed excluded from the result')
+local g3b = afusBase({ { 0, 96 }, { -96, 0 }, { 96, 0 } })
+eq(count(Cascade.run(g3, { [1] = true }, 'now', 'certain')), count(Cascade.run(g3b, { [1] = true }, 'now', 'certain')), 'insertion order does not change the result')
+for k in pairs(Cascade.run(g3, { [2] = true, [3] = true }, 'now', 'certain')) do
+	truthy(Cascade.run(g3, { [2] = true, [3] = true }, 'now', 'possible')[k], 'possible is a superset of certain')
+end
+local u4 = { [1] = { defID = FUSION, team = 0, x = 0, y = 0, z = 0 }, [2] = { defID = WIND, team = 0, x = 96, y = 0, z = 0 } }
+local g4 = Graph.new(defs, fakeEngine(u4)); g4:addUnit(1, false); g4:addUnit(2, true)
+eq(Cascade.run(g4, { [1] = true }, 'now', 'certain')[2], nil, 'unfinished fusion is no source in now mode')
+truthy(Cascade.run(g4, { [1] = true }, 'planned', 'certain')[2], 'unfinished fusion is a source in planned mode')
+g4:addQueued('q', FUSION, 0, -96, 0, 0, 0)
+eq(Cascade.run(g4, { [1] = true }, 'now', 'certain').q, nil, 'queued node absent in now mode')
+truthy(Cascade.run(g4, { [1] = true }, 'planned', 'certain').q == nil, 'queued fusion survives a fusion blast in planned mode (2120 < 3800)')
+-- fresh victim: 2120 * 1.0025 < 2130 so it survives even "possible"; once hit, with armour facing +x and the fusion at -x, up to 2x lands it in "possible" only
+local uv = { [1] = { defID = FUSION, team = 0, x = 0, y = 0, z = 0 }, [2] = { defID = VICTIM, team = 0, x = 96, y = 0, z = 0, fx = 1, fz = 0 } }
+local gv = Graph.new(defs, fakeEngine(uv)); gv:addUnit(1, true); gv:addUnit(2, false)
+eq(Cascade.run(gv, { [1] = true }, 'planned', 'possible')[2], nil, 'fresh victim survives')
+gv:onHit(2)
+truthy(Cascade.run(gv, { [1] = true }, 'planned', 'possible')[2], 'hit victim facing away may die')
+eq(Cascade.run(gv, { [1] = true }, 'planned', 'certain')[2], nil, 'hit victim does not certainly die')
+-- components: two afus 160 apart kill each other (8745 >= 7900) and share a component; the fusion at 400 is killed (7378) but cannot kill back (530)
+local u5 = { [1] = { defID = AFUS, team = 0, x = 0, y = 0, z = 0 }, [2] = { defID = AFUS, team = 0, x = 160, y = 0, z = 0 }, [3] = { defID = FUSION, team = 0, x = 400, y = 0, z = 0 } }
+local g5 = Graph.new(defs, fakeEngine(u5)); for k in pairs(u5) do g5:addUnit(k, true) end
+local comps, compOf = Cascade.components(g5, { [1] = true, [2] = true, [3] = true }, 'now')
+eq(compOf[1], compOf[2], 'mutual killers share a component'); truthy(compOf[3] ~= compOf[1], 'one-way victim is its own component')
+eq(#comps, 2, 'two components')
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
