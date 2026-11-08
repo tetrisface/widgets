@@ -438,6 +438,38 @@ eq(intents[2].kind, 'line', 'line per victim'); eq(intents[2].x1, 200, 'line fro
 local erase = n:eraseIntents(intents)
 eq(erase[1].kind, 'erase', 'erase intents'); eq(#erase, 3, 'point plus both line ends')
 
+-- render -----------------------------------------------------------------
+
+section('render')
+local Render = dofile('Widgets/gui_chain_explosions/include/render_gl4.lua')
+local flat, flatCount = Render.pack({ { x = 1, y = 2, z = 3, radius = 48, colour = Render.COLOUR.red, kind = Render.KIND.solid, pulse = 1, phase = 0 } })
+eq(flatCount, 1, 'one instance'); eq(#flat, 12, 'twelve floats per instance'); eq(flat[4], 48, 'radius in posscale.w'); eq(flat[9], 0, 'kind in params.x'); eq(flat[10], 1, 'pulse in params.y')
+local glCalls = {}
+local glObject = setmetatable({}, { __index = function(_, name) return function(_, a) glCalls[#glCalls + 1] = name .. ':' .. tostring(a); return true end end })
+local fakeShader = setmetatable({ shaderObj = 1 }, { __index = function(_, name) return function() glCalls[#glCalls + 1] = 'shader:' .. name; return true end end })
+local fakeGl = {
+	GetVBO = function() return glObject end,
+	GetVAO = function() return glObject end,
+	GetUniformLocation = function() return 0 end,
+	LuaShader = setmetatable({ GetEngineUniformBufferDefs = function() return '' end }, { __call = function() return fakeShader end }),
+	Texture = function() end, DepthTest = function() end, Culling = function() end,
+	UniformFloat = function() end, UniformInt = function() end,
+}
+local renderer = Render.new(fakeGl, { ARRAY_BUFFER = 1, TRIANGLE_FAN = 6 }, function() end)
+truthy(renderer:init(), 'renderer initialises'); eq(renderer.capacity, 2048, 'initial capacity')
+local many = {}
+for i = 1, 2049 do many[i] = { x = i, y = 0, z = 0, radius = 10, colour = Render.COLOUR.teal, kind = Render.KIND.overview, pulse = 0, phase = 0 } end
+renderer:upload(Render.pack(many))
+eq(renderer.capacity, 4096, 'buffer grows past capacity'); eq(renderer.count, 2049, 'all instances kept')
+glCalls = {}
+renderer:draw(1.5)
+truthy(#glCalls > 0, 'draw issues GL calls')
+renderer:upload({}, 0)
+glCalls = {}
+renderer:draw(1.5)
+eq(#glCalls, 0, 'nothing drawn when empty')
+renderer:shutdown()
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
