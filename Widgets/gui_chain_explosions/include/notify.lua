@@ -1,3 +1,4 @@
+-- luacheck: globals setmetatable
 -- Importance filter for allied placements and the beacons it raises.
 -- Pact: the new building and a major building of mine doom each other, in
 -- either direction; reported every time. Loss: it newly dooms lesser
@@ -25,7 +26,7 @@ local function collectMine(self, keys, nodes, tier, out)
 	end
 end
 
-local function decision(level, colour, node, victims)
+local function buildDecision(level, colour, node, victims)
 	local keys, tiers, certainCount = {}, {}, 0
 	for _, victim in ipairs(victims) do
 		keys[#keys + 1] = victim.key
@@ -97,11 +98,11 @@ function Notify:decide(node, result, nodes)
 	collectMine(self, result.possible, nodes, 'possible', victims)
 	local colour = pactColour(self, node, result, nodes, victims)
 	if colour then
-		return decision('pact', colour, node, victims)
+		return buildDecision('pact', colour, node, victims)
 	end
 	local kept = unseenLoss(self, node, victims)
 	if kept then
-		return decision('loss', 'yellow', node, kept)
+		return buildDecision('loss', 'yellow', node, kept)
 	end
 	return nil
 end
@@ -140,7 +141,7 @@ function Notify:newest()
 	return self.list[#self.list]
 end
 
-function Notify:shareIntents(beacon, nodes)
+function Notify.shareIntents(_, beacon, nodes)
 	local d = beacon.decision
 	local intents = { { kind = 'point', x = d.x, y = d.y, z = d.z, text = tostring(d.certainCount) } }
 	for _, key in ipairs(d.victims) do
@@ -152,7 +153,7 @@ function Notify:shareIntents(beacon, nodes)
 	return intents
 end
 
-function Notify:eraseIntents(intents)
+function Notify.eraseIntents(_, intents)
 	local erase = {}
 	for _, intent in ipairs(intents) do
 		if intent.kind == 'point' then

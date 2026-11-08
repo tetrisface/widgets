@@ -1,3 +1,4 @@
+-- luacheck: globals setmetatable
 -- GL4 instanced ground marks: one unit circle, one instance buffer, one shader.
 -- Instance kinds select the mark in the fragment shader; pulses and the
 -- ripple are driven by a time uniform so the buffer is only re-uploaded when

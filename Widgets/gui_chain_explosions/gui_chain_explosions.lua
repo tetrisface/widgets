@@ -1,3 +1,5 @@
+-- luacheck: globals pcall coroutine next
+-- luacheck: no self
 function widget:GetInfo()
 	return {
 		name = 'Chain Explosions',

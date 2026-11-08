@@ -1,3 +1,4 @@
+-- luacheck: globals dofile setmetatable
 -- Node registry with explosion edges. Nodes are own and allied immobile units
 -- plus queued build orders; an edge v -> u carries the base damage v's death
 -- explosion deals to u (falloff and armor type applied, flanking and armored

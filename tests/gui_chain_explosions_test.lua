@@ -1,5 +1,5 @@
 -- Run with: lua tests/gui_chain_explosions_test.lua
--- luacheck: globals UnitDefs WeaponDefNames Spring gl GL WG VFS Game widget widgetHandler
+-- luacheck: globals UnitDefs WeaponDefNames Spring gl GL WG VFS Game widget widgetHandler dofile error print type setmetatable
 
 local failures = 0
 
@@ -242,9 +242,9 @@ g:setFinished(20); eq(g.nodes[20].state, 'finished', 'finished state')
 local ghost = g:ghost(FUSION, 0, 0, -96, 0, 0)
 truthy(ghost.inn[10] > 0, 'ghost takes damage from the fusion'); truthy(ghost.out[10] > 0, 'ghost reaches the fusion'); eq(g.nodes[10].inn.ghost, nil, 'ghost not mirrored by default')
 g:attachGhost(ghost); truthy(g.nodes[10].inn.ghost > 0, 'ghost attached'); g:detachGhost(ghost); eq(g.nodes[10].inn.ghost, nil, 'ghost detached')
-local count = 0
-for _ in g:neighbours(0, 0) do count = count + 1 end
-eq(count, 3, 'neighbours in the surrounding cells')
+local neighbourCount = 0
+for _ in g:neighbours(0, 0) do neighbourCount = neighbourCount + 1 end
+eq(neighbourCount, 3, 'neighbours in the surrounding cells')
 
 -- cascade ----------------------------------------------------------------
 

@@ -121,7 +121,8 @@ local function ellipsoidDistance(shape, lx, ly, lz)
 	end
 	local theta = atan2(a * y, b * x)
 	local phi = atan2(z, c * sqrt(x2a2 + y2b2))
-	local currDist, lastDist = 0, 0
+	local currDist = 0
+	local lastDist
 	for _ = 1, 10 do
 		local sint, cost, sinp, cosp = sin(theta), cos(theta), sin(phi), cos(phi)
 		local fx, fy, fz = a * cosp * cost - x, b * cosp * sint - y, c * sinp - z

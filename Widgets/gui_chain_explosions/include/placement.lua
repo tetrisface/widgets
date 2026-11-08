@@ -1,3 +1,4 @@
+-- luacheck: globals setmetatable
 -- Placement verdict: what a planned building newly dooms, and whether an
 -- existing chain dooms it. Always evaluated in planned mode. Base cascades
 -- (without the ghost) are memoised per graph version and shared across cells.

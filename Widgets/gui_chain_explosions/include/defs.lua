@@ -1,3 +1,4 @@
+-- luacheck: globals dofile setmetatable
 -- Static per-def data for node defs: explosion, collision shape, model midpoint,
 -- cost and tier. Built lazily so models are only loaded for defs that appear.
 

@@ -1,3 +1,4 @@
+-- luacheck: globals setmetatable
 -- Adapter over BAR's WG.BuilderQueueApi (luaui/Widgets/api_builder_queue.lua):
 -- turns own and allied queued build orders into plain node events and
 -- forwards promotion and removal.
