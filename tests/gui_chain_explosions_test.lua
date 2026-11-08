@@ -179,6 +179,73 @@ UnitDefs[8] = def(8, 'armdrag', 3800, '', BOX(16, 16, 16), 2, 2, 1, 1, { customP
 eq(Defs.new(UnitDefs, WeaponDefNames, dims):get(8), nil, 'decoration is not a node def')
 UnitDefs[8] = nil
 
+-- graph ------------------------------------------------------------------
+
+-- units[unitID] = {defID, team, x, y, z, facing, health, finished, fx, fz}
+local function fakeEngine(units)
+	return {
+		unitDefID = function(id) return units[id] and units[id].defID end,
+		unitTeam = function(id) return units[id] and units[id].team end,
+		unitPosition = function(id)
+			local u = units[id]
+			if not u then return nil end
+			local d = DIMS[u.defID]
+			return u.x, u.y, u.z, u.x + d.midx, u.y + d.midy, u.z + d.midz
+		end,
+		unitHealth = function(id)
+			local u = units[id]
+			if not u then return nil end
+			return u.health or UnitDefs[u.defID].health, UnitDefs[u.defID].health, u.finished == false and 0.5 or 1
+		end,
+		unitColVol = function() return nil end,
+		unitBuildFacing = function(id) return units[id] and units[id].facing or 0 end,
+		unitArmored = function() return false, 1 end,
+		unitFlanking = function(id)
+			local u = units[id]
+			if not u then return nil end
+			return 1, u.fx or 0, 0, u.fz or 1, 1, 2
+		end,
+		isAlliedTeam = function(team) return team <= 1 end,
+	}
+end
+
+section('graph')
+local Graph = dofile('Widgets/gui_chain_explosions/include/graph.lua')
+local units = {
+	[10] = { defID = FUSION, team = 0, x = 0, y = 0, z = 0 },
+	[11] = { defID = FUSION, team = 0, x = 96, y = 0, z = 0 },
+	[12] = { defID = WIND, team = 1, x = 0, y = 0, z = 120 },
+	[13] = { defID = FUSION, team = 2, x = 200, y = 0, z = 0 },
+}
+local g = Graph.new(defs, fakeEngine(units))
+truthy(g:addUnit(10, true), 'own fusion added'); truthy(g:addUnit(11, true), 'second fusion added'); truthy(g:addUnit(12, false), 'allied wind added')
+eq(g:addUnit(13, true), nil, 'enemy team is not a node')
+local w = g.nodes[10].out[11]
+near(w, 2650 * (240.001 - 50.5) / 240.001, 1e-6, 'edge weight at the box face')
+near(g.nodes[11].inn[10], w, 1e-9, 'mirrored in-edge')
+near(g.nodes[11].dir[10].x, -1, 1e-9, 'direction from victim to source')
+eq(g.nodes[12].state, 'building', 'unfinished state'); eq(g.nodes[12].out[10], nil, 'wind has no explosion')
+truthy(g.nodes[10].out[12] > 0, 'fusion reaches the wind')
+eq(g.nodes[10].fresh, false, 'scanned unit is not fresh'); eq(g.nodes[12].fresh, true, 'unit created under watch is fresh')
+local v0 = g.version
+g:remove(11)
+eq(g.nodes[10].out[11], nil, 'edge removed'); truthy(g.version > v0, 'version bumps on removal')
+g:remove(999); g:onHit(999); g:refresh(999)
+local q = g:addQueued('q1', AFUS, 1, 300, 0, 0, 0)
+eq(q.state, 'queued', 'queued state'); eq(q.health, 7900, 'queued health is max'); near(q.cy, 48, 1e-9, 'queued centre from model mid')
+truthy(g.nodes[10].inn['q1'] > 0, 'queued afus reaches the fusion')
+units[20] = { defID = AFUS, team = 1, x = 300, y = 0, z = 0 }
+g:promote('q1', 20)
+eq(g.nodes['q1'], nil, 'queued key gone'); eq(g.nodes[20].state, 'building', 'promoted state')
+truthy(g.nodes[10].inn[20] > 0, 'edge re-keyed'); eq(g.nodes[10].inn['q1'], nil, 'old edge key gone'); eq(g.nodes[20].fresh, true, 'promoted node is fresh')
+g:setFinished(20); eq(g.nodes[20].state, 'finished', 'finished state')
+local ghost = g:ghost(FUSION, 0, 0, -96, 0, 0)
+truthy(ghost.inn[10] > 0, 'ghost takes damage from the fusion'); truthy(ghost.out[10] > 0, 'ghost reaches the fusion'); eq(g.nodes[10].inn.ghost, nil, 'ghost not mirrored by default')
+g:attachGhost(ghost); truthy(g.nodes[10].inn.ghost > 0, 'ghost attached'); g:detachGhost(ghost); eq(g.nodes[10].inn.ghost, nil, 'ghost detached')
+local count = 0
+for _ in g:neighbours(0, 0) do count = count + 1 end
+eq(count, 3, 'neighbours in the surrounding cells')
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
