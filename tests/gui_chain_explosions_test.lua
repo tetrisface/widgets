@@ -301,6 +301,52 @@ local comps, compOf = Cascade.components(g5, { [1] = true, [2] = true, [3] = tru
 eq(compOf[1], compOf[2], 'mutual killers share a component'); truthy(compOf[3] ~= compOf[1], 'one-way victim is its own component')
 eq(#comps, 2, 'two components')
 
+-- placement --------------------------------------------------------------
+
+section('placement')
+local Placement = dofile('Widgets/gui_chain_explosions/include/placement.lua')
+local u6 = { [1] = { defID = WIND, team = 0, x = 2000, y = 0, z = 2000 } }
+local g6 = Graph.new(defs, fakeEngine(u6)); g6:addUnit(1, true)
+eq(Placement.new(g6, Cascade):evaluate(g6:ghost(FUSION, 0, 0, 0, 0, 0)).verdict, 'teal', 'nothing in reach is teal')
+-- a wind ghost 60 from a fusion dies (tube distance 43, 2174 >= 196) and kills nothing
+local u7 = { [1] = { defID = FUSION, team = 0, x = 0, y = 0, z = 0 } }
+local g7 = Graph.new(defs, fakeEngine(u7)); g7:addUnit(1, true)
+local r7 = Placement.new(g7, Cascade):evaluate(g7:ghost(WIND, 60, 0, 0, 0, 0))
+eq(r7.verdict, 'yellow', 'leaf victim is yellow'); truthy(r7.doomed, 'ghost doomed'); eq(r7.triggers[1], 1, 'trigger is the fusion')
+eq(g7.nodes.ghost, nil, 'ghost detached after evaluation'); eq(g7.nodes[1].inn.ghost, nil, 'no ghost edge left behind')
+-- an afus ghost between two fusions certainly kills both: 10600 * (640.001 - 50.5) / 640.001 = 9764 each
+local u8 = { [1] = { defID = FUSION, team = 0, x = -96, y = 0, z = 0 }, [2] = { defID = FUSION, team = 0, x = 96, y = 0, z = 0 } }
+local g8 = Graph.new(defs, fakeEngine(u8)); g8:addUnit(1, true); g8:addUnit(2, true)
+local r8 = Placement.new(g8, Cascade):evaluate(g8:ghost(AFUS, 0, 0, 0, 0, 0))
+eq(r8.verdict, 'red', 'certain new deaths are red'); eq(r8.certainCount, 2, 'two certain victims'); eq(r8.possibleCount, 0, 'possible excludes certain')
+-- a fusion ghost next to a standing VICTIM with armour facing +z: 2120 certain < 2130, 2120 * 1.5 possible >= 2130
+local u9 = { [1] = { defID = VICTIM, team = 0, x = 96, y = 0, z = 0 } }
+local g9 = Graph.new(defs, fakeEngine(u9)); g9:addUnit(1, true)
+local r9 = Placement.new(g9, Cascade):evaluate(g9:ghost(FUSION, 0, 0, 0, 0, 0))
+eq(r9.verdict, 'orange', 'possible-only deaths are orange'); eq(r9.certainCount, 0, 'no certain victims'); eq(r9.possibleCount, 1, 'one possible victim')
+-- a third fusion around an afus is only yellow: no single trigger's chain reaches the afus
+local u9b = { [1] = { defID = AFUS, team = 0, x = 0, y = 0, z = 0 }, [2] = { defID = FUSION, team = 0, x = 96, y = 0, z = 0 }, [3] = { defID = FUSION, team = 0, x = -96, y = 0, z = 0 } }
+local g9b = Graph.new(defs, fakeEngine(u9b)); for k in pairs(u9b) do g9b:addUnit(k, true) end
+eq(Placement.new(g9b, Cascade):evaluate(g9b:ghost(FUSION, 0, 0, 96, 0, 0)).verdict, 'yellow', 'third fusion around an afus')
+-- queued orders count: an afus ghost next to five queued fusions in a row certainly kills all five
+local g10 = Graph.new(defs, fakeEngine({}))
+for i = 1, 5 do g10:addQueued('q' .. i, FUSION, 0, 96 * i, 0, 0, 0) end
+local r10 = Placement.new(g10, Cascade):evaluate(g10:ghost(AFUS, 0, 0, 0, 0, 0))
+eq(r10.verdict, 'red', 'queued fusions die'); eq(r10.certainCount, 5, 'all five queued fusions')
+-- evaluateNode on a registered allied afus gives the ghost's verdict and leaves the graph intact
+u8[3] = { defID = AFUS, team = 1, x = 0, y = 0, z = 0 }; g8:addUnit(3, true)
+local rn = Placement.new(g8, Cascade):evaluateNode(3)
+eq(rn.verdict, 'red', 'registered node verdict'); eq(rn.certainCount, 2, 'registered node victims')
+truthy(g8.nodes[3], 'node restored'); truthy(g8.nodes[1].inn[3] > 0, 'node edges restored')
+-- base cascades are memoised while the graph version is unchanged
+local runs = 0
+local counting = setmetatable({ run = function(...) runs = runs + 1; return Cascade.run(...) end }, { __index = Cascade })
+local evm = Placement.new(g8, counting)
+evm:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
+local firstRuns = runs
+evm:evaluate(g8:ghost(WIND, 0, 0, 220, 0, 0))
+truthy(runs - firstRuns < firstRuns, 'second evaluation reuses base cascades')
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
