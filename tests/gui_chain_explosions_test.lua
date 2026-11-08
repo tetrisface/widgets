@@ -396,6 +396,48 @@ feed:replay()
 eq(feedEvents[#feedEvents], 'add:2_300_300:2:0:300:0:300:2', 'replay forwards active orders')
 feed:detach(); eq(#api._cbs.added, 0, 'callbacks unregistered'); falsy(feed.attached, 'detached flag')
 
+-- notify -----------------------------------------------------------------
+
+section('notify')
+local Notify = dofile('Widgets/gui_chain_explosions/include/notify.lua')
+local cfg = { majorCost = 3000, beaconSeconds = 30, seenSeconds = 2, shareSeconds = 60 }
+local nnodes = {
+	myfus = { key = 'myfus', team = 0, defID = FUSION, x = 0, y = 0, z = 0 },
+	mymm = { key = 'mymm', team = 0, defID = MMKR, x = 50, y = 0, z = 0 },
+	myllt = { key = 'myllt', team = 0, defID = LLT, x = 60, y = 0, z = 0 },
+	theirs = { key = 'theirs', team = 1, defID = AFUS, x = 200, y = 5, z = 0 },
+	theirwind = { key = 'theirwind', team = 1, defID = WIND, x = 250, y = 0, z = 0 },
+}
+local function res(certain, possible, doomed, members)
+	return { certain = certain or {}, possible = possible or {}, doomed = doomed or false, triggerMembers = members or {} }
+end
+local n = Notify.new(cfg, 0, defs)
+local pact = n:decide(nnodes.theirs, res({ 'myfus' }), nnodes)
+eq(pact.level, 'pact', 'major victim of mine is a pact'); eq(pact.colour, 'red', 'certain pact is red'); eq(pact.victims[1], 'myfus', 'victim listed'); eq(pact.certainCount, 1, 'certain count')
+eq(n:decide(nnodes.theirs, res({}, { 'myfus' }), nnodes).colour, 'orange', 'possible pact is orange')
+eq(n:decide(nnodes.theirs, res({}, {}, true, { 'myfus' }), nnodes).level, 'pact', 'their major doomed by my major is a pact')
+eq(n:decide(nnodes.theirwind, res({}, {}, true, { 'myfus' }), nnodes), nil, 'their minor building doomed by mine is silent')
+truthy(n:decide(nnodes.theirs, res({ 'myfus' }), nnodes), 'pact repeats')
+local loss = n:decide(nnodes.theirs, res({ 'mymm', 'myllt' }), nnodes)
+eq(loss.level, 'loss', 'minor victims are a loss'); eq(loss.colour, 'yellow', 'loss is yellow'); eq(#loss.victims, 1, 'low-tier defence dropped')
+eq(n:decide(nnodes.theirs, res({ 'mymm' }), nnodes), nil, 'same pattern is silent')
+eq(n:decide(nnodes.theirs, res({ 'myllt' }), nnodes), nil, 'only low-tier defence is silent')
+eq(n:decide(nnodes.theirs, res({}, {}, true, { 'mymm' }), nnodes), nil, 'doomed by a non-major is silent')
+eq(n:decide(nnodes.myfus, res({ 'mymm' }), nnodes), nil, 'own nodes never notify')
+eq(n:decide(nnodes.theirs, res({ 'theirwind' }), nnodes), nil, 'allied-only victims are silent')
+n:raise(pact, 100)
+eq(#n:beacons(), 1, 'beacon raised'); eq(n:newest().decision.key, 'theirs', 'newest beacon')
+n:tick(101, 1, function() return false end); eq(#n:beacons(), 1, 'unseen beacon stays')
+n:tick(102, 1, function() return true end); n:tick(103, 1, function() return true end)
+eq(#n:beacons(), 0, 'seen for 2 s expires')
+n:raise(pact, 200); n:tick(231, 1, function() return false end); eq(#n:beacons(), 0, 'lifetime expires')
+n:raise(pact, 300); n:retract('theirs'); eq(#n:beacons(), 0, 'retracted')
+local intents = n:shareIntents({ decision = pact }, nnodes)
+eq(intents[1].kind, 'point', 'point first'); eq(intents[1].text, '1', 'digit label'); eq(intents[1].x, 200, 'point at the site')
+eq(intents[2].kind, 'line', 'line per victim'); eq(intents[2].x1, 200, 'line from the site'); eq(intents[2].x2, 0, 'line to the victim')
+local erase = n:eraseIntents(intents)
+eq(erase[1].kind, 'erase', 'erase intents'); eq(#erase, 3, 'point plus both line ends')
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
