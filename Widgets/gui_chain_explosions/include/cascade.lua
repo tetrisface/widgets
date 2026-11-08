@@ -44,20 +44,41 @@ local function firstBound(victim, sourceKey)
 	return Damage.flankFactor(victim.flank, d.x, d.y, d.z, victim.fx, victim.fy, victim.fz)
 end
 
-function Cascade.run(graph, seeds, mode, tier)
-	local nodes = graph.nodes
-	local certain = tier == 'certain'
-	local dead, queue, result = {}, {}, {}
-	for key in pairs(seeds) do
-		local node = nodes[key]
-		if node and Cascade.isPresent(node, mode) then
-			dead[key] = true
-			if Cascade.isSource(node, mode) then
-				queue[#queue + 1] = key
-			end
-		end
+-- A cascade state: the dead set and the per-victim damage accumulators. An
+-- extension reads through to a base state and writes only to its own tables,
+-- so a memoised base is never mutated.
+local function newState(mode, tier)
+	return { mode = mode, tier = tier, dead = {}, taken = {}, sumMax = {}, bestLoss = {} }
+end
+
+local function isDead(acc, base, key)
+	return acc.dead[key] or (base ~= nil and base.dead[key]) or false
+end
+
+-- Applies one hit and returns the victim's damage bound so far in this tier.
+local function applyHit(acc, base, victimKey, victim, sourceKey, w)
+	local damage = w * victim.armorMultiple
+	if acc.tier == 'certain' then
+		local total = (acc.taken[victimKey] or (base and base.taken[victimKey]) or 0) + damage * victim.flank.min
+		acc.taken[victimKey] = total
+		return total
 	end
-	local taken, sumMax, bestLoss = {}, {}, {}
+	local sumMax = (acc.sumMax[victimKey] or (base and base.sumMax[victimKey]) or 0) + damage * victim.flank.max
+	acc.sumMax[victimKey] = sumMax
+	local loss = (victim.flank.max - firstBound(victim, sourceKey)) * damage
+	local best = acc.bestLoss[victimKey]
+	if best == nil and base then
+		best = base.bestLoss[victimKey]
+	end
+	if best == nil or loss < best then
+		best = loss
+	end
+	acc.bestLoss[victimKey] = best
+	return sumMax - best
+end
+
+local function propagate(graph, acc, base, queue, result)
+	local nodes, mode = graph.nodes, acc.mode
 	local head = 1
 	while head <= #queue do
 		local sourceKey = queue[head]
@@ -65,22 +86,10 @@ function Cascade.run(graph, seeds, mode, tier)
 		local source = nodes[sourceKey]
 		for victimKey, w in pairs(source.out) do
 			local victim = nodes[victimKey]
-			if not dead[victimKey] and victim and Cascade.isPresent(victim, mode) then
-				local base = w * victim.armorMultiple
-				local total
-				if certain then
-					total = (taken[victimKey] or 0) + base * victim.flank.min
-					taken[victimKey] = total
-				else
-					sumMax[victimKey] = (sumMax[victimKey] or 0) + base * victim.flank.max
-					local loss = (victim.flank.max - firstBound(victim, sourceKey)) * base
-					if bestLoss[victimKey] == nil or loss < bestLoss[victimKey] then
-						bestLoss[victimKey] = loss
-					end
-					total = sumMax[victimKey] - bestLoss[victimKey]
-				end
+			if victim and not isDead(acc, base, victimKey) and Cascade.isPresent(victim, mode) then
+				local total = applyHit(acc, base, victimKey, victim, sourceKey, w)
 				if total >= Cascade.health(victim, mode) then
-					dead[victimKey] = true
+					acc.dead[victimKey] = true
 					result[victimKey] = true
 					if Cascade.isSource(victim, mode) then
 						queue[#queue + 1] = victimKey
@@ -89,7 +98,54 @@ function Cascade.run(graph, seeds, mode, tier)
 			end
 		end
 	end
-	return result
+end
+
+-- Returns the set of victims (seeds excluded) and the state to extend from.
+function Cascade.run(graph, seeds, mode, tier)
+	local nodes = graph.nodes
+	local acc = newState(mode, tier)
+	local queue, result = {}, {}
+	for key in pairs(seeds) do
+		local node = nodes[key]
+		if node and Cascade.isPresent(node, mode) then
+			acc.dead[key] = true
+			if Cascade.isSource(node, mode) then
+				queue[#queue + 1] = key
+			end
+		end
+	end
+	propagate(graph, acc, nil, queue, result)
+	return result, acc
+end
+
+-- Continues a base cascade after attaching one more node: until that node
+-- dies the cascade is unchanged, and it can only die from sources already
+-- dead in the base. Returns the newly dead set (subject excluded) and
+-- whether the subject died. Cost is proportional to the difference, not to
+-- the whole chain.
+function Cascade.extend(graph, base, subjectKey)
+	local nodes = graph.nodes
+	local subject = nodes[subjectKey]
+	if not subject or base.dead[subjectKey] then
+		return {}, base.dead[subjectKey] == true
+	end
+	local acc = newState(base.mode, base.tier)
+	local total = 0
+	for sourceKey, w in pairs(subject.inn) do
+		local source = nodes[sourceKey]
+		if source and base.dead[sourceKey] and Cascade.isSource(source, base.mode) then
+			total = applyHit(acc, nil, subjectKey, subject, sourceKey, w)
+		end
+	end
+	if total < Cascade.health(subject, base.mode) then
+		return {}, false
+	end
+	acc.dead[subjectKey] = true
+	local result = {}
+	if Cascade.isSource(subject, base.mode) then
+		propagate(graph, acc, base, { subjectKey }, result)
+	end
+	return result, true
 end
 
 -- v alone certainly kills u.

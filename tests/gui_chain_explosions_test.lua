@@ -1,5 +1,5 @@
 -- Run with: lua tests/gui_chain_explosions_test.lua
--- luacheck: globals UnitDefs WeaponDefNames Spring gl GL WG VFS Game widget widgetHandler dofile error print type setmetatable
+-- luacheck: globals UnitDefs WeaponDefNames Spring gl GL WG VFS Game widget widgetHandler dofile error print type setmetatable next
 
 local failures = 0
 
@@ -245,6 +245,16 @@ g:attachGhost(ghost); truthy(g.nodes[10].inn.ghost > 0, 'ghost attached'); g:det
 local neighbourCount = 0
 for _ in g:neighbours(0, 0) do neighbourCount = neighbourCount + 1 end
 eq(neighbourCount, 3, 'neighbours in the surrounding cells')
+-- health sweeps do not churn the version: small changes and construction progress are absorbed, big changes bump
+local uh = { [1] = { defID = FUSION, team = 0, x = 0, y = 0, z = 0, health = 3800 }, [2] = { defID = FUSION, team = 0, x = 400, y = 0, z = 0, finished = false, health = 1000 } }
+local gh = Graph.new(defs, fakeEngine(uh)); gh:addUnit(1, true); gh:addUnit(2, false)
+local vh = gh.version
+uh[1].health = 3790; gh:refresh(1)
+eq(gh.version, vh, 'tiny health change does not bump the version'); eq(gh.nodes[1].health, 3790, 'health is still tracked')
+uh[2].health = 2000; gh:refresh(2)
+eq(gh.version, vh, 'construction progress does not bump the version'); eq(gh.nodes[2].health, 2000, 'construction health tracked')
+uh[1].health = 2000; gh:refresh(1)
+truthy(gh.version > vh, 'large health change bumps the version')
 
 -- cascade ----------------------------------------------------------------
 
@@ -300,6 +310,35 @@ local g5 = Graph.new(defs, fakeEngine(u5)); for k in pairs(u5) do g5:addUnit(k, 
 local comps, compOf = Cascade.components(g5, { [1] = true, [2] = true, [3] = true }, 'now')
 eq(compOf[1], compOf[2], 'mutual killers share a component'); truthy(compOf[3] ~= compOf[1], 'one-way victim is its own component')
 eq(#comps, 2, 'two components')
+-- extend: continuing a memoised base state with a newly attached node equals a fresh run with that node present.
+-- fusion at the origin; wind at 241 survives it alone in the certain tier (176 < 196); an estor ghost at 81 dies (1987 >= 1890) and its blast finishes the wind
+local ux = { [1] = { defID = FUSION, team = 0, x = 0, y = 0, z = 0 }, [2] = { defID = WIND, team = 0, x = 241, y = 0, z = 0 } }
+local gx = Graph.new(defs, fakeEngine(ux)); gx:addUnit(1, true); gx:addUnit(2, true)
+for _, tier in ipairs({ 'certain', 'possible' }) do
+	local baseSet, baseState = Cascade.run(gx, { [1] = true }, 'planned', tier)
+	truthy(baseState, 'run returns its state (' .. tier .. ')')
+	local ghostX = gx:ghost(ESTOR, 81, 0, 0, 0, 0)
+	gx:attachGhost(ghostX)
+	local fresh = Cascade.run(gx, { [1] = true }, 'planned', tier)
+	local newly, died = Cascade.extend(gx, baseState, 'ghost')
+	truthy(died, 'estor ghost dies to the fusion (' .. tier .. ')')
+	for key in pairs(fresh) do
+		if key ~= 'ghost' and not baseSet[key] then truthy(newly[key], 'extend finds ' .. tostring(key) .. ' (' .. tier .. ')') end
+	end
+	for key in pairs(newly) do
+		truthy(fresh[key] and not baseSet[key], 'extend adds nothing beyond the fresh run (' .. tier .. ')')
+	end
+	gx:detachGhost(ghostX)
+	eq(gx.nodes[2].inn.ghost, nil, 'ghost detached (' .. tier .. ')')
+end
+local baseC, stateC = Cascade.run(gx, { [1] = true }, 'planned', 'certain')
+eq(baseC[2], nil, 'wind survives the fusion alone')
+local ghostC = gx:ghost(ESTOR, 81, 0, 0, 0, 0); gx:attachGhost(ghostC)
+local newlyC = Cascade.extend(gx, stateC, 'ghost')
+truthy(newlyC[2], 'the estor blast finishes the wind'); gx:detachGhost(ghostC)
+local far = gx:ghost(ESTOR, 900, 0, 0, 0, 0); gx:attachGhost(far)
+local newlyFar, diedFar = Cascade.extend(gx, stateC, 'ghost')
+falsy(diedFar, 'ghost out of reach does not die'); eq(next(newlyFar), nil, 'and nothing new dies'); gx:detachGhost(far)
 
 -- placement --------------------------------------------------------------
 
@@ -346,6 +385,21 @@ evm:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
 local firstRuns = runs
 evm:evaluate(g8:ghost(WIND, 0, 0, 220, 0, 0))
 truthy(runs - firstRuns < firstRuns, 'second evaluation reuses base cascades')
+-- a budget turns an evaluation partial; the next call finishes it and matches a single-shot result
+local stops = 0
+local evb = Placement.new(g8, Cascade)
+local budgeted = evb:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0), function() stops = stops + 1; return stops > 1 end)
+truthy(budgeted.partial, 'evaluation stops at the budget'); truthy(budgeted.verdict, 'partial result still has a verdict')
+local finished = evb:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0), function() return false end)
+falsy(finished.partial, 'second call completes')
+local single = Placement.new(g8, Cascade):evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
+eq(finished.verdict, single.verdict, 'budgeted result equals the single-shot verdict'); eq(#finished.triggers, #single.triggers, 'same triggers')
+-- evaluateNode is repeatable on one evaluator, can be budgeted, and does not disturb later ghost evaluations
+local evn = Placement.new(g8, Cascade)
+local first = evn:evaluateNode(3)
+eq(evn:evaluateNode(3).certainCount, first.certainCount, 'node evaluation repeats')
+falsy(evn:evaluateNode(3, function() return true end).partial, 'memoised node evaluation completes under a budget')
+eq(evn:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0)).verdict, single.verdict, 'ghost verdict unaffected by node evaluations')
 
 -- queue feed -------------------------------------------------------------
 
@@ -432,6 +486,8 @@ n:tick(102, 1, function() return true end); n:tick(103, 1, function() return tru
 eq(#n:beacons(), 0, 'seen for 2 s expires')
 n:raise(pact, 200); n:tick(231, 1, function() return false end); eq(#n:beacons(), 0, 'lifetime expires')
 n:raise(pact, 300); n:retract('theirs'); eq(#n:beacons(), 0, 'retracted')
+n:raise(pact, 400); n:rekey('theirs', 77)
+eq(n:newest().decision.key, 77, 'beacon follows a re-keyed node'); n:retract(77); eq(#n:beacons(), 0, 'retract by the new key')
 local intents = n:shareIntents({ decision = pact }, nnodes)
 eq(intents[1].kind, 'point', 'point first'); eq(intents[1].text, '1', 'digit label'); eq(intents[1].x, 200, 'point at the site')
 eq(intents[2].kind, 'line', 'line per victim'); eq(intents[2].x1, 200, 'line from the site'); eq(intents[2].x2, 0, 'line to the victim')
@@ -582,8 +638,22 @@ actions.chain_explosions_share()
 truthy(markers.erased >= 1, 'second press erases the markers')
 wapi._cbs.removed[1]('2_300_0', {})
 eq(#state.notifier:beacons(), 0, 'cancelled order retracts the beacon')
+-- an allied order whose construction starts before the worker evaluated it still notifies, under the unit's key
+wapi._cbs.added[1]('2_300_300', { unitDefId = AFUS, teamId = 1, positionX = 300, positionY = 0, positionZ = 300, rotation = 0 })
+wunits[30] = { defID = AFUS, team = 1, x = 300, y = 0, z = 300 }
+widget:UnitCreated(30, AFUS, 1, nil)
+updates(5)
+eq(#state.notifier:beacons(), 1, 'beacon raised for the promoted order'); eq(state.notifier:newest().decision.key, 30, 'beacon keyed by the unit')
+widget:UnitDestroyed(30, AFUS, 1)
+eq(#state.notifier:beacons(), 0, 'destroying the unit retracts its beacon')
 widget:UnitTaken(10, FUSION, 0, 2)
 falsy(state.graph:has(10), 'unit taken by an enemy team is dropped')
+-- a unit shared to an ally: UnitTaken fires before the engine changes the team, UnitGiven after
+widget:UnitTaken(11, FUSION, 0, 1)
+falsy(state.graph:has(11), 'taken unit is dropped until it is given')
+wunits[11].team = 1
+widget:UnitGiven(11, FUSION, 1, 0)
+eq(state.graph.nodes[11].team, 1, 'given unit carries the new team')
 widget:UnitDamaged(4242, FUSION, 0, 10, false, 1, 1, 11, FUSION, 0)
 widget:UnitDestroyed(4242, FUSION, 0)
 hoverUnit = 11

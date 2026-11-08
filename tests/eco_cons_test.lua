@@ -442,7 +442,7 @@ test('resource trend is the windowed mean with a dead band', function()
   state.teamResources.energy = nil
 end)
 
-test('build power need follows team runway instead of single-target stall predictions', function()
+test('assisting build power may live off storage until it would last too short a time', function()
   initialize()
   state.teamResources.metal = {5000, 10000, 12000, 15000, 12000, 0, 0, 0}
   state.teamResources.energy = {5000, 10000, 900, 1000, 900, 0, 0, 0}
@@ -454,7 +454,27 @@ test('build power need follows team runway instead of single-target stall predic
   state.teamResources.energy = {500, 10000, 1000, 900, 1000, 0, 0, 0}
   api.updateResourceNeeds()
   powerNeed = api.getNeeds()
-  assertEqual(powerNeed, 0, 'energy emptying within the runway horizon blocks build power')
+  assertEqual(powerNeed, 0, 'energy emptying within the urgent horizon blocks build power')
+
+  initialize()
+  state.rulesParams = {mmLevel = 0.5, mmUse = 500, mmCapacity = 500}
+  state.teamResources.energy = {500, 10000, 1000, 900, 1000, 0, 0, 0}
+  api.updateResourceNeeds()
+  assertTrue(api.getNeeds() >= 0.75, 'unless converters cause the drain: they shut off on their own')
+
+  -- the opening: both draining, metal well below full, and many seconds of storage left
+  initialize()
+  state.teamResources.metal = {600, 1000, 50, 10, 50, 0, 0, 0}
+  state.teamResources.energy = {840, 1000, 158, 96, 158, 0, 0, 0}
+  api.updateResourceNeeds()
+  assertTrue(api.getNeeds() >= 0.75, 'the storage lasts 15 and 13 seconds: live off it')
+
+  -- late game: the same small share of the flow, and the storage is gone in a fraction of a second
+  initialize()
+  state.teamResources.metal = {100, 10000, 100000, 99000, 100000, 0, 0, 0}
+  state.teamResources.energy = {5000, 10000, 900, 1000, 900, 0, 0, 0}
+  api.updateResourceNeeds()
+  assertEqual(api.getNeeds(), 0, 'the storage lasts 0.1 seconds: nothing to live off')
 
   initialize()
   state.teamResources.metal = {50, 10000, 200, 100, 200, 0, 0, 0}
@@ -490,8 +510,13 @@ test('build power need and rounds stop at break-even', function()
 
   state.teamResources.metal = {9000, 10000, 400, 500, 400, 0, 0, 0}
   assertNear(api.buildPowerShortfall(), 0, 1e-9, 'the idle build power alone uses up the surplus')
+  assertEqual(api.batchSize('power', UnitDefs[11]), 0, 'so no turret is placed')
   api.updateResourceNeeds()
-  assertEqual(api.getNeeds(), 0, 'at break-even: no more build power, assisted or placed')
+  assertTrue(api.getNeeds() >= 0.75, 'while assisting lives off the 9000 in storage')
+
+  state.teamResources.metal = {0, 10000, 400, 500, 400, 0, 0, 0}
+  api.updateResourceNeeds()
+  assertEqual(api.getNeeds(), 0, 'at break-even with nothing stored: no more build power, assisted or placed')
 
   api.setAssignedTargetBuildSpeed({})
   assertEqual(api.buildPowerShortfall(), nil, 'nothing under construction: cannot be told')
@@ -1010,6 +1035,31 @@ test('only holes inside a cluster are filled, never by a lone building of the ty
   state.health = {}
   state.positions = {}
   UnitDefs[7], UnitDefs[10] = nil, nil
+end)
+
+test('a factory that makes mobile builders is build power one step removed, and is never placed', function()
+  UnitDefs[14] = unitDef({name = 'corlab', canMove = false, isFactory = true, isBuilder = true, buildSpeed = 100, buildOptions = {15}})
+  UnitDefs[15] = unitDef({name = 'corck', isBuilder = true, buildSpeed = 100, canAssist = true})
+  UnitDefs[16] = unitDef({name = 'corgant', canMove = false, isFactory = true, isBuilder = true, buildSpeed = 100, buildOptions = {17}})
+  UnitDefs[17] = unitDef({name = 'corkrog'})
+  initialize({}, {[140] = 14, [141] = 16})
+  assertEqual(WG.eco_cons.ecoTypeOf(14), 'power', 'it can make a constructor')
+  assertEqual(WG.eco_cons.ecoTypeOf(16), nil, 'one that makes no builders is no eco')
+  assertFalse(api.isPlaceable(UnitDefs[14]), 'assisted when under construction, placed never')
+
+  state.teamUnitsByDefs = {140, 141}
+  state.health = {[140] = {health = 10, maxHealth = 100, build = 0.1}, [141] = {health = 10, maxHealth = 100, build = 0.1}}
+  state.positions = {[140] = {500, 0, 500}, [141] = {900, 0, 500}}
+  api.setNeeds(1, 0, 0)
+  local needs = api.normalizedPositiveNeeds()
+  assertEqual(#needs, 1, 'the need has something to assist')
+  assertEqual(#needs[1].candidateAlternatives, 1, 'only the factory that makes builders')
+  assertEqual(needs[1].candidateAlternatives[1].id, 140, 'and that is the frame the free builders go to')
+
+  state.teamUnitsByDefs = {}
+  state.health = {}
+  state.positions = {}
+  UnitDefs[14], UnitDefs[15], UnitDefs[16], UnitDefs[17] = nil, nil, nil, nil
 end)
 
 test('a starved need with nothing to assist places the scav version next to the nearest cluster', function()

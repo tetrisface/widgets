@@ -115,6 +115,14 @@ function Notify:retract(key)
 	end
 end
 
+function Notify:rekey(oldKey, newKey)
+	for _, beacon in ipairs(self.list) do
+		if beacon.decision.key == oldKey then
+			beacon.decision.key = newKey
+		end
+	end
+end
+
 function Notify:raise(decision, now)
 	self:retract(decision.key)
 	self.list[#self.list + 1] = { decision = decision, raisedAt = now, seenFor = 0 }

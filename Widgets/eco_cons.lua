@@ -53,16 +53,13 @@ local protectedResurrectDefNames = {armcom = true, legcom = true, corcom = true}
 -- resource thresholds
 local STALL_LEVEL = 0.01           -- resource fraction below this == stalling
 local LEAK_LEVEL = 0.99            -- resource fraction above this == leaking
-local METAL_LEVEL_HIGH = 0.8       -- metal level deemed comfortably high
-local METAL_LEVEL_LOW = 0.15       -- metal level above this still allows power building
 local METAL_LEVEL_FULL = 0.96      -- metal level at which the conversion floor may be raised
 local POWER_NEED_AFFORDABLE_FLOOR = 0.75 -- minimum buildpower priority when eco can afford it
 local STALL_RUNWAY_SECONDS = 2     -- storage empties within this at the current pull == already stalling
-local POWER_RUNWAY_SECONDS = 10    -- no extra build power if a resource empties within this at the current drain
--- An energy shortage is judged by how long the storage covers it: many seconds early in a game,
--- milliseconds late, when the flows dwarf the storage.
-local SHORTAGE_URGENT_SECONDS = 5  -- storage lasting this or less: energy need 1
-local SHORTAGE_CALM_SECONDS = 60   -- storage lasting this or more: energy need 0.5
+-- Storage is judged by how long it covers a drain: many seconds early in a game, milliseconds
+-- late, when the flows dwarf the storage.
+local STORAGE_URGENT_SECONDS = 5   -- lasting this or less: energy need 1, and no more build power assisted
+local STORAGE_CALM_SECONDS = 60    -- lasting this or more: energy need 0.5
 local TREND_DEADBAND = 0.001       -- |mean(income - expense)| below this fraction of storage per second counts as flat
 
 -- energy conversion (mmLevel is the storage fraction converters may not eat below;
@@ -159,7 +156,6 @@ local regularizedNegativeMetal = false
 local regularizedNegativeEnergy = false
 local regularizedPositiveEnergy = true
 local regularizedPositiveMetal = true
-local needPower = true
 local needEnergy = true
 local needMM = true
 local powerNeed = 0.5
@@ -446,9 +442,10 @@ function Placement.isScavVersion(unitName)
 end
 
 -- Anything immobile, which includes nano turrets (the engine does not flag those as buildings).
--- Extractors and geothermal need a spot, so they are never placed.
+-- Extractors and geothermal need a spot and factories are the player's strategy, so those are never placed.
 function Placement.isPlaceable(unitDef)
-  return not unitDef.canMove and (unitDef.extractsMetal or 0) == 0 and not (unitDef.customParams or {}).geothermal
+  return not unitDef.canMove and not unitDef.isFactory and (unitDef.extractsMetal or 0) == 0 and
+    not (unitDef.customParams or {}).geothermal
 end
 
 function widget:Initialize()
@@ -498,6 +495,16 @@ function widget:Initialize()
     widget:UnitFinished(unitID, unitDefID, myTeamId)
   end
 
+  local function buildsMobileBuilders(unitDef)
+    for _, optionDefID in ipairs(unitDef.buildOptions or {}) do
+      local option = UnitDefs[optionDefID]
+      if option and option.isBuilder and option.canMove then
+        return true
+      end
+    end
+    return false
+  end
+
   for unitDefID, unitDef in pairs(UnitDefs) do
     defBuildPowerScore[unitDefID] = BuildPowerScore(unitDef)
     defEnergyScore[unitDefID] = EnergyScore(unitDef)
@@ -511,18 +518,21 @@ function widget:Initialize()
       end
     end
 
+    -- build power one step removed: the factory makes the constructor that makes the rest
+    local isIndirectBuildPower = unitDef.isFactory and buildsMobileBuilders(unitDef)
     if
-      not unitDef.isFactory and
-        (unitDef.isBuilder or (unitDef.buildSpeed and unitDef.buildSpeed > 0) or
-          (unitDef.extractsMetal and unitDef.extractsMetal > 0) or
-          MetalMakingEfficiencyDef(unitDef) > 0 or
-          (unitDef.metalMake and unitDef.metalMake > 0) or
-          (EnergyMakeDef(unitDef) > 0))
+      isIndirectBuildPower or
+        (not unitDef.isFactory and
+          (unitDef.isBuilder or (unitDef.buildSpeed and unitDef.buildSpeed > 0) or
+            (unitDef.extractsMetal and unitDef.extractsMetal > 0) or
+            MetalMakingEfficiencyDef(unitDef) > 0 or
+            (unitDef.metalMake and unitDef.metalMake > 0) or
+            (EnergyMakeDef(unitDef) > 0)))
      then
       ecoBuildDefIds[unitDefID] = true
 
       local ecoType = 'mMM'
-      if unitDef.isBuilder or (unitDef.buildSpeed and unitDef.buildSpeed > 0) then
+      if isIndirectBuildPower or unitDef.isBuilder or (unitDef.buildSpeed and unitDef.buildSpeed > 0) then
         ecoType = 'power'
       elseif EnergyMakeDef(unitDef) > 0 then
         ecoType = 'energy'
@@ -844,7 +854,6 @@ local function readResourceSnapshot(resourceType)
 
   local localDelta = income - expenseActual
   local level = SafeDivide(current, storage, 0)
-  local runwaySeconds = localDelta < 0 and current / -localDelta or math.huge
 
   return {
     current = current,
@@ -858,7 +867,6 @@ local function readResourceSnapshot(resourceType)
     supply = income + (received or 0), -- own income plus what allies hand over: all that expense may draw on
     localDelta = localDelta,
     level = level,
-    runwaySeconds = runwaySeconds,
     isOverflowing = level > LEAK_LEVEL,
     isLocallyPositive = localDelta > 0,
     isLocallyNegative = localDelta < 0
@@ -891,15 +899,20 @@ local function readConversionSnapshot()
   }
 end
 
-local function recomputePowerNeed(metalSnapshot, energySnapshot)
-  -- at or past break-even, more build power (assisted or placed) only turns the surplus into a stall
-  local shortfall = Placement.buildPowerShortfall()
-  if
-    not needPower or isMetalStalling or isEnergyStalling or
-      metalSnapshot.runwaySeconds < POWER_RUNWAY_SECONDS or
-      energySnapshot.runwaySeconds < POWER_RUNWAY_SECONDS or
-      (shortfall and shortfall <= 0)
-   then
+-- What each resource has to spare per second for assisting. Storage counts until it would last less
+-- than STORAGE_URGENT_SECONDS: most of what there is to spend in the opening, next to nothing against
+-- the flows late in a game. Assisting can be undone within seconds, so unlike placed build power it
+-- may live off storage. What converters use is spare too: they shut off on their own.
+local function assistSpare(metalSnapshot, energySnapshot, conversion)
+  return
+    metalSnapshot.supply + metalSnapshot.current / STORAGE_URGENT_SECONDS - metalSnapshot.expenseActual,
+    energySnapshot.supply + energySnapshot.current / STORAGE_URGENT_SECONDS + conversion.use - energySnapshot.expenseActual
+end
+
+local function recomputePowerNeed(metalSnapshot, energySnapshot, conversion)
+  local metalSpare, energySpare = assistSpare(metalSnapshot, energySnapshot, conversion)
+  local feedable = Placement.buildPowerFeedable(metalSpare, energySpare)
+  if isMetalStalling or isEnergyStalling or metalSpare <= 0 or energySpare <= 0 or (feedable and feedable <= 0) then
     powerNeed = 0
     return
   end
@@ -932,7 +945,7 @@ local function recomputeEnergyAndMMNeed(metalSnapshot, energySnapshot, conversio
   local shortfall = energyShortfall(energySnapshot, conversion)
   if shortfall > 0 then
     -- a real shortage, however full the storage still is; how urgent depends on how long it lasts
-    energyNeed = Interpolate(energySnapshot.current / shortfall, SHORTAGE_URGENT_SECONDS, SHORTAGE_CALM_SECONDS, 1, 0.5)
+    energyNeed = Interpolate(energySnapshot.current / shortfall, STORAGE_URGENT_SECONDS, STORAGE_CALM_SECONDS, 1, 0.5)
     return
   end
 
@@ -1046,9 +1059,6 @@ local function UpdateResourceNeeds()
   isMetalLeaking = metalSnapshot.isOverflowing and regularizedPositiveMetal
   isEnergyLeaking = energySnapshot.isOverflowing and regularizedPositiveEnergy
 
-  needPower =
-    (metalLevel > METAL_LEVEL_HIGH or (regularizedPositiveMetal and metalLevel > METAL_LEVEL_LOW)) and
-    (positiveMMLevel or not regularizedNegativeEnergy)
   needEnergy =
     isEnergyStalling or energyShortfall(energySnapshot, conversionSnapshot) > 0 or
     not (energySnapshot.isOverflowing or isEnergyLeaking or (energyLevel > conversionSnapshot.floor and energySnapshot.isLocallyNegative))
@@ -1056,7 +1066,7 @@ local function UpdateResourceNeeds()
     positiveMMLevel and not metalSnapshot.isOverflowing and
     (not regularizedNegativeEnergy or isEnergyLeaking or isMetalStalling)
 
-  recomputePowerNeed(metalSnapshot, energySnapshot)
+  recomputePowerNeed(metalSnapshot, energySnapshot, conversionSnapshot)
   recomputeEnergyAndMMNeed(metalSnapshot, energySnapshot, conversionSnapshot)
 end
 
@@ -1936,12 +1946,12 @@ function Placement.shortfall(ecoType)
   return Placement.buildPowerShortfall() or 0
 end
 
--- Build power the resources can feed on top of what the team has; nil while nothing is under
--- construction, since then nothing tells what a build point costs. One build point of the current
--- targets costs a known amount of metal and energy, so each resource's surplus says how many more
--- build points per second it could feed, and the tighter one rules. Storage is no supply: build
--- power that lives off it stalls once that is empty. Negative while the resources are the bottleneck.
-function Placement.buildPowerShortfall()
+-- Build power the given spare resources per second can feed on top of what the team has; nil while
+-- nothing is under construction, since then nothing tells what a build point costs. One build point
+-- of the current targets costs a known amount of metal and energy, so each resource's spare says how
+-- many more build points per second it could feed, and the tighter one rules. Negative while the
+-- resources are the bottleneck.
+function Placement.buildPowerFeedable(metalSpare, energySpare)
   local busy, metalDrain, energyDrain = 0, 0, 0
   for targetId, buildSpeed in pairs(assignedTargetBuildSpeed) do
     local def = UnitIdDef(targetId)
@@ -1954,12 +1964,18 @@ function Placement.buildPowerShortfall()
   if busy <= 0 then
     return nil
   end
-  local metal, energy = readResourceSnapshot('metal'), readResourceSnapshot('energy')
   local feedable = busy * math.min(
-    SafeDivide(metal.supply - metal.expenseActual, metalDrain, math.huge),
-    SafeDivide(energy.supply - energy.expenseActual, energyDrain, math.huge)
+    SafeDivide(metalSpare, metalDrain, math.huge),
+    SafeDivide(energySpare, energyDrain, math.huge)
   )
   return feedable - (totalBuildSpeed - busy)
+end
+
+-- Build power to place. Storage is no supply here: placed build power stays once the storage is
+-- empty, and past break-even it only turns a surplus into a stall.
+function Placement.buildPowerShortfall()
+  local metal, energy = readResourceSnapshot('metal'), readResourceSnapshot('energy')
+  return Placement.buildPowerFeedable(metal.supply - metal.expenseActual, energy.supply - energy.expenseActual)
 end
 
 -- Every family of the type the team owns, as {family, unit, owned, investment, cost, perBuilding},
@@ -2837,6 +2853,7 @@ if ECO_CONS_TEST then
     setAssignedTargetBuildSpeed = function(speeds) assignedTargetBuildSpeed = speeds end,
     setTotalBuildSpeed = function(speed) totalBuildSpeed = speed end,
     buildPowerShortfall = Placement.buildPowerShortfall,
+    isPlaceable = Placement.isPlaceable,
     familyKey = Placement.familyKey,
     adjacentPositions = Placement.adjacentPositions,
     placeForNeeds = Placement.PlaceForNeeds,

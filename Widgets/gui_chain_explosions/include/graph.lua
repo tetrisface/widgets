@@ -100,6 +100,12 @@ local function edgeWeight(source, victim)
 	if not explosion then
 		return nil
 	end
+	-- surface distance >= centre distance - bounding radius, so this rejects cheaply and exactly
+	local dx, dy, dz = victim.cx - source.x, victim.cy - source.y, victim.cz - source.z
+	local reach = explosion.R + victim.shape.bound
+	if dx * dx + dy * dy + dz * dz > reach * reach then
+		return nil
+	end
 	local d = Volume.surfaceDistance(victim.shape, victim.frame, victim.cx, victim.cy, victim.cz, source.x, source.y, source.z)
 	if d > explosion.R then
 		return nil
@@ -180,11 +186,19 @@ local function disconnect(self, node)
 	end
 end
 
--- Returns true when health, armor or flanking changed.
+-- Health changes smaller than this share of max health do not count as a graph change.
+local HEALTH_VERSION_STEP = 0.02
+
+-- Returns true when the node changed enough to invalidate cached results.
+-- Health is always tracked, but an unfinished building's health grows every
+-- frame (and planned mode ignores it), and a finished building only counts a
+-- change beyond a small step, so the health sweep does not churn the version.
 local function readLive(self, node)
 	local engine = self.engine
 	local unitID = node.unitID
-	local before = node.health .. ':' .. node.armorMultiple .. ':' .. node.fx .. ':' .. node.fy .. ':' .. node.fz
+	local oldHealth, oldArmor = node.health, node.armorMultiple
+	local oldFx, oldFy, oldFz = node.fx, node.fy, node.fz
+	local oldMin, oldMax = node.flank.min, node.flank.max
 	local health = engine.unitHealth(unitID)
 	if health then
 		node.health = health
@@ -200,8 +214,10 @@ local function readLive(self, node)
 			node.fx, node.fy, node.fz = dx, dy, dz
 		end
 	end
-	local after = node.health .. ':' .. node.armorMultiple .. ':' .. node.fx .. ':' .. node.fy .. ':' .. node.fz
-	return before ~= after
+	local healthChanged = node.state == 'finished' and math.abs(node.health - oldHealth) >= node.maxHealth * HEALTH_VERSION_STEP
+	return healthChanged or node.armorMultiple ~= oldArmor
+		or node.fx ~= oldFx or node.fy ~= oldFy or node.fz ~= oldFz
+		or node.flank.min ~= oldMin or node.flank.max ~= oldMax
 end
 
 local function liveShape(self, unitID, info)

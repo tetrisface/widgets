@@ -20,6 +20,7 @@ local Config = {
 	seenSeconds = 2,
 	shareSeconds = 60,
 	workBudgetMs = 1,
+	placementBudgetMs = 2,
 	overview = false,
 }
 
@@ -45,7 +46,7 @@ local VERDICT = {
 	teal = { colour = COLOUR.teal, pulse = 0 },
 }
 local ACTIONS = { 'chain_explosions_overview', 'chain_explosions_jump', 'chain_explosions_share', 'chain_explosions_debug' }
-local SCAN_BATCH = 32
+local SCAN_BATCH = 8
 local OVERVIEW_BATCH = 8
 local SELECTION_POLL_SECONDS = 0.2
 local DEBUG_ECHO_SECONDS = 5
@@ -145,12 +146,20 @@ local function nextPending()
 	return nil
 end
 
+local function workerExhausted()
+	return Spring.DiffTimers(Spring.GetTimer(), state.workerStart, true) >= Config.workBudgetMs
+end
+
 local function evaluatePending(key)
 	local node = state.graph.nodes[key]
 	if not node or node.team == myTeam then
 		return
 	end
-	local result = state.evaluator:evaluateNode(key)
+	local result = state.evaluator:evaluateNode(key, workerExhausted)
+	if result and result.partial then
+		queueNotify(key)
+		return
+	end
 	local decision = result and state.notifier:decide(node, result, state.graph.nodes)
 	if not decision then
 		return
@@ -164,6 +173,24 @@ local function dropNode(key)
 	state.graph:remove(key)
 	state.notifier:retract(key)
 	clearPending(key)
+	markDirty()
+end
+
+-- A queued order became a unit: the node, a pending evaluation and any beacon
+-- follow it under the unit's key. Works in either callin order (ours or the
+-- Builder Queue API's first).
+local function promoteQueued(queuedKey, unitID)
+	local wasPending = state.pendingSet[queuedKey]
+	clearPending(queuedKey)
+	if state.graph:has(unitID) then
+		state.graph:remove(queuedKey)
+	else
+		state.graph:promote(queuedKey, unitID)
+	end
+	state.notifier:rekey(queuedKey, unitID)
+	if wasPending then
+		queueNotify(unitID)
+	end
 	markDirty()
 end
 
@@ -184,15 +211,9 @@ local feedHandlers = {
 		end
 	end,
 	created = function(key, unitID)
-		if not state.graph:has(key) then
-			return
+		if state.graph:has(key) then
+			promoteQueued(key, unitID)
 		end
-		if state.graph:has(unitID) then
-			state.graph:remove(key)
-		else
-			state.graph:promote(key, unitID)
-		end
-		markDirty()
 	end,
 }
 
@@ -279,11 +300,11 @@ local function stepWorker()
 end
 
 local function runWorker()
-	local t0 = Spring.GetTimer()
+	state.workerStart = Spring.GetTimer()
 	repeat
 		local worked = stepWorker()
-	until not worked or Spring.DiffTimers(Spring.GetTimer(), t0, true) >= Config.workBudgetMs
-	state.stats.workerMs = Spring.DiffTimers(Spring.GetTimer(), t0, true)
+	until not worked or workerExhausted()
+	state.stats.workerMs = Spring.DiffTimers(Spring.GetTimer(), state.workerStart, true)
 end
 
 -- placement ------------------------------------------------------------------
@@ -316,10 +337,16 @@ local function cachedEvaluation(cell, defID, bx, by, bz, facing)
 		return cached
 	end
 	local t0 = Spring.GetTimer()
+	local function budgetSpent()
+		return Spring.DiffTimers(Spring.GetTimer(), t0, true) >= Config.placementBudgetMs
+	end
 	local ghost = state.graph:ghost(defID, bx, by, bz, facing, myTeam)
-	cached = { result = state.evaluator:evaluate(ghost), ghost = ghost }
+	cached = { result = state.evaluator:evaluate(ghost, budgetSpent), ghost = ghost }
 	state.stats.placementMs = Spring.DiffTimers(Spring.GetTimer(), t0, true)
-	state.cache.results[cell] = cached
+	-- a partial verdict is shown but not cached, so the next Update continues it from the memo
+	if not cached.result.partial then
+		state.cache.results[cell] = cached
+	end
 	return cached
 end
 
@@ -711,8 +738,7 @@ function widget:UnitCreated(unitID, unitDefID, unitTeam)
 	local x, _, z = Spring.GetUnitPosition(unitID)
 	local queuedKey = x and (unitDefID .. '_' .. math.floor(x) .. '_' .. math.floor(z))
 	if queuedKey and state.graph:has(queuedKey) then
-		state.graph:promote(queuedKey, unitID)
-		markDirty()
+		promoteQueued(queuedKey, unitID)
 		return
 	end
 	if not state.graph:addUnit(unitID, false) then
@@ -725,19 +751,20 @@ function widget:UnitCreated(unitID, unitDefID, unitTeam)
 end
 
 function widget:UnitFinished(unitID)
-	state.graph:setFinished(unitID)
-	markDirty()
+	if state.graph:has(unitID) then
+		state.graph:setFinished(unitID)
+		markDirty()
+	end
 end
 
 function widget:UnitDestroyed(unitID)
 	dropNode(unitID)
 end
 
-function widget:UnitTaken(unitID, _, _, newTeam)
+-- Fires before the engine assigns the new team (Unit.cpp:1543 then :1564), so
+-- the node is only dropped here; UnitGiven re-adds it with the new team.
+function widget:UnitTaken(unitID)
 	dropNode(unitID)
-	if isAllied(newTeam) then
-		addLiveUnit(unitID)
-	end
 end
 
 function widget:UnitGiven(unitID, _, newTeam)
