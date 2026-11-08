@@ -347,6 +347,55 @@ local firstRuns = runs
 evm:evaluate(g8:ghost(WIND, 0, 0, 220, 0, 0))
 truthy(runs - firstRuns < firstRuns, 'second evaluation reuses base cascades')
 
+-- queue feed -------------------------------------------------------------
+
+section('queue feed')
+local QueueFeed = dofile('Widgets/gui_chain_explosions/include/queue_feed.lua')
+local function fakeApi()
+	local cbs = { added = {}, removed = {}, created = {} }
+	local active = {}
+	local function unregister(_, cb)
+		for _, list in pairs(cbs) do
+			for i = #list, 1, -1 do
+				if list[i] == cb then table.remove(list, i) end
+			end
+		end
+	end
+	return {
+		OnBuildCommandAdded = function(cb) cbs.added[#cbs.added + 1] = cb; return { eventName = 'onBuildCommandAdded', callback = cb } end,
+		OnBuildCommandRemoved = function(cb) cbs.removed[#cbs.removed + 1] = cb; return { eventName = 'onBuildCommandRemoved', callback = cb } end,
+		OnUnitCreated = function(cb) cbs.created[#cbs.created + 1] = cb; return { eventName = 'onUnitCreated', callback = cb } end,
+		UnregisterCallback = unregister,
+		ForEachActiveBuildCommand = function(cb) for id, e in pairs(active) do cb(id, e) end end,
+		_cbs = cbs,
+		_active = active,
+	}
+end
+local feedEvents = {}
+local feed = QueueFeed.new(defs, function(team) return team <= 1 end, {
+	added = function(key, defID, team, x, y, z, facing) feedEvents[#feedEvents + 1] = 'add:' .. key .. ':' .. defID .. ':' .. team .. ':' .. x .. ':' .. y .. ':' .. z .. ':' .. facing end,
+	removed = function(key) feedEvents[#feedEvents + 1] = 'rem:' .. key end,
+	created = function(key, unitID) feedEvents[#feedEvents + 1] = 'cre:' .. key .. ':' .. unitID end,
+})
+falsy(feed:attach(nil), 'no api means not attached')
+local api = fakeApi()
+truthy(feed:attach(api), 'attached'); truthy(feed.attached, 'attached flag')
+local entry = { unitDefId = FUSION, teamId = 1, positionX = 100, positionY = 10, positionZ = 200, rotation = 1 }
+api._cbs.added[1]('1_100_200', entry)
+eq(feedEvents[#feedEvents], 'add:1_100_200:1:1:100:10:200:1', 'allied building order forwarded')
+api._cbs.added[1]('7_0_0', { unitDefId = TANK, teamId = 1, positionX = 0, positionY = 0, positionZ = 0, rotation = 0 })
+eq(#feedEvents, 1, 'a mobile unit order is ignored')
+api._cbs.added[1]('1_5_5', { unitDefId = FUSION, teamId = 2, positionX = 5, positionY = 0, positionZ = 5, rotation = 0 })
+eq(#feedEvents, 1, 'an enemy order is ignored')
+api._cbs.created[1](55, FUSION, '1_100_200', entry)
+eq(feedEvents[#feedEvents], 'cre:1_100_200:55', 'creation forwarded')
+api._cbs.removed[1]('1_100_200', entry)
+eq(feedEvents[#feedEvents], 'rem:1_100_200', 'removal forwarded')
+api._active['2_300_300'] = { unitDefId = AFUS, teamId = 0, positionX = 300, positionY = 0, positionZ = 300, rotation = 2 }
+feed:replay()
+eq(feedEvents[#feedEvents], 'add:2_300_300:2:0:300:0:300:2', 'replay forwards active orders')
+feed:detach(); eq(#api._cbs.added, 0, 'callbacks unregistered'); falsy(feed.attached, 'detached flag')
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
