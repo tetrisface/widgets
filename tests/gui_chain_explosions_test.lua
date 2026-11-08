@@ -112,6 +112,73 @@ for mobility = 0, 10, 0.25 do
 	end
 end
 
+-- fixture: real BAR numbers for the eco buildings, one synthetic victim -----
+
+local FUSION, AFUS, WIND, ESTOR, MMKR, LLT, TANK, VICTIM = 1, 2, 3, 4, 5, 6, 7, 9
+local W_FUSION, W_AFUS, W_ESTOR, W_ADVMM = 'fusionExplosion', 'customfusionexplo', 'energystorage', 'advmetalmaker'
+WeaponDefNames = {
+	[W_FUSION] = { id = 1, damageAreaOfEffect = 240, edgeEffectiveness = 0, damages = { [0] = 2650, [1] = 1560 } },
+	[W_AFUS] = { id = 2, damageAreaOfEffect = 640, edgeEffectiveness = 0, damages = { [0] = 10600, [1] = 2000 } },
+	[W_ESTOR] = { id = 3, damageAreaOfEffect = 210, edgeEffectiveness = 0, damages = { [0] = 980, [1] = 980 } },
+	[W_ADVMM] = { id = 4, damageAreaOfEffect = 160, edgeEffectiveness = 0, damages = { [0] = 1220, [1] = 1220 } },
+}
+local function def(id, name, hp, explosion, colVol, xsize, zsize, metal, energy, extra)
+	local d = {
+		id = id, name = name, health = hp, deathExplosion = explosion, armorType = 0, isImmobile = true,
+		collisionVolume = colVol, xsize = xsize, zsize = zsize, metalCost = metal, energyCost = energy,
+		weapons = {}, customParams = { techlevel = 2 }, radius = 60,
+	}
+	for k, v in pairs(extra or {}) do d[k] = v end
+	return d
+end
+local function BOX(x, y, z, ox, oy, oz)
+	return { type = 'box', scaleX = x, scaleY = y, scaleZ = z, offsetX = ox or 0, offsetY = oy or 0, offsetZ = oz or 0, boundingRadius = math.sqrt((x / 2) ^ 2 + (y / 2) ^ 2 + (z / 2) ^ 2) }
+end
+local function CYL(x, y, z)
+	return { type = 'cylinder', scaleX = x, scaleY = y, scaleZ = z, offsetX = 0, offsetY = 0, offsetZ = 0, boundingRadius = math.sqrt((y / 2) ^ 2 + (x / 2) ^ 2) }
+end
+UnitDefs = {
+	[FUSION] = def(FUSION, 'armfus', 3800, W_FUSION, BOX(91, 57, 59, 0, 0, -2), 12, 10, 3350, 18000),
+	[AFUS] = def(AFUS, 'armafus', 7900, W_AFUS, BOX(96, 96, 96), 12, 12, 9700, 69000),
+	[WIND] = def(WIND, 'armwin', 196, '', CYL(34, 87, 34), 6, 6, 40, 175),
+	[ESTOR] = def(ESTOR, 'armestor', 1890, W_ESTOR, CYL(42, 34, 42), 6, 6, 170, 1700),
+	[MMKR] = def(MMKR, 'armmmkr', 445, W_ADVMM, { type = 'sphere', scaleX = 1, scaleY = 1, scaleZ = 1, offsetX = 0, offsetY = 0, offsetZ = 0, defaultToSphere = true, defaultToFootPrint = true }, 8, 8, 380, 21000),
+	[LLT] = def(LLT, 'armllt', 620, '', CYL(32, 77, 32), 4, 4, 85, 680, { weapons = { {} }, customParams = { techlevel = 1 } }),
+	[TANK] = def(TANK, 'armstump', 1000, '', BOX(30, 30, 40), 4, 4, 150, 1500, { isImmobile = false }),
+	-- synthetic: 2130 health sits between 1x and 2x of the 2120 a fusion deals at 48 elmos
+	[VICTIM] = def(VICTIM, 'victim', 2130, '', BOX(96, 96, 96), 12, 12, 100, 100),
+}
+local DIMS = {
+	[FUSION] = { radius = 60, height = 57, midx = 0, midy = 28, midz = 0 },
+	[AFUS] = { radius = 83, height = 96, midx = 0, midy = 48, midz = 0 },
+	[WIND] = { radius = 45, height = 87, midx = 0, midy = 43, midz = 0 },
+	[ESTOR] = { radius = 30, height = 34, midx = 0, midy = 17, midz = 0 },
+	[MMKR] = { radius = 45, height = 52, midx = 0, midy = 26, midz = 0 },
+	[LLT] = { radius = 40, height = 77, midx = 0, midy = 38, midz = 0 },
+	[VICTIM] = { radius = 83, height = 96, midx = 0, midy = 48, midz = 0 },
+}
+local function dims(defID)
+	return DIMS[defID]
+end
+
+-- defs -------------------------------------------------------------------
+
+section('defs')
+local Defs = dofile('Widgets/gui_chain_explosions/include/defs.lua')
+local defs = Defs.new(UnitDefs, WeaponDefNames, dims)
+local fus = defs:get(FUSION)
+eq(fus.maxHealth, 3800, 'max health'); eq(fus.explosion.R, 240, 'explosion radius'); eq(fus.explosion.damages[0], 2650, 'explosion damage')
+eq(fus.shape.hx, 45.5, 'def shape'); eq(fus.midy, 28, 'model mid y'); near(fus.cost, 3350 + 18000 / 60, 1e-9, 'cost'); eq(fus.footRadius, 48, 'foot radius')
+eq(defs:get(WIND).explosion, nil, 'no explosion')
+eq(defs:get(MMKR).shape.kind, 'box', 'footprint default'); eq(defs:get(MMKR).shape.hx, 32, 'footprint half extent')
+eq(defs:get(TANK), nil, 'mobile unit is not a node def')
+truthy(defs:isMajor(FUSION, 3000), 'fusion is major'); falsy(defs:isMajor(MMKR, 3000), 'converter is not major')
+truthy(defs:isLowTierDefence(LLT), 'llt is low-tier defence'); falsy(defs:isLowTierDefence(FUSION), 'fusion is not defence')
+near(defs:maxReach(), 640 + math.sqrt(48 ^ 2 + 48 ^ 2 + 48 ^ 2), 1e-6, 'max reach')
+UnitDefs[8] = def(8, 'armdrag', 3800, '', BOX(16, 16, 16), 2, 2, 1, 1, { customParams = { decoration = 1 } })
+eq(Defs.new(UnitDefs, WeaponDefNames, dims):get(8), nil, 'decoration is not a node def')
+UnitDefs[8] = nil
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
