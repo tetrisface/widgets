@@ -82,6 +82,36 @@ eq(live.kind, 'cylinder', 'live kind'); eq(live.axis, 1, 'live axis'); eq(live.h
 near(box.bound, math.sqrt(45.5 ^ 2 + 28.5 ^ 2 + 29.5 ^ 2), 1e-6, 'box bounding radius')
 near(cyl.bound, math.sqrt(17 ^ 2 + 21 ^ 2), 1e-6, 'cylinder bounding radius')
 
+-- damage -----------------------------------------------------------------
+
+section('damage')
+local Damage = dofile('Widgets/gui_chain_explosions/include/damage.lua')
+near(Damage.falloff(0.5, 240, 0), 1, 1e-9, 'd below 1 is full damage')
+near(Damage.falloff(240, 240, 0), 0.001 / 240.001, 1e-9, 'edge of radius')
+near(Damage.falloff(48, 240, 0), (240.001 - 48) / 240.001, 1e-9, 'linear falloff')
+near(Damage.falloff(48, 240, 1), 1, 1e-9, 'edge effectiveness 1 is no falloff')
+near(Damage.falloff(100, 320, 0.5), (320.001 - 100) / (320.001 - 50), 1e-9, 'partial edge effectiveness')
+eq(Damage.falloff(241, 240, 0), 0, 'outside radius')
+local fusionExplosion = { R = 240, edge = 0, damages = { [0] = 2650, [1] = 1560 } }
+near(Damage.edgeWeight(fusionExplosion, 0, 48), 2650 * (240.001 - 48) / 240.001, 1e-6, 'weight by armor type 0')
+near(Damage.edgeWeight(fusionExplosion, 1, 0), 1560, 1e-9, 'weight by armor type 1')
+local barFlank = { min = 1, max = 2 }
+near(Damage.flankFactor(barFlank, 1, 0, 0, 1, 0, 0), 1, 1e-9, 'armour faces the source')
+near(Damage.flankFactor(barFlank, 1, 0, 0, -1, 0, 0), 2, 1e-9, 'source behind the armour')
+near(Damage.flankFactor(barFlank, 1, 0, 0, 0, 0, 1), 1.5, 1e-9, 'source at a right angle')
+near(Damage.freshBound(barFlank), 1.5 - 0.5 * math.sqrt(99) / 10, 1e-9, 'fresh first-hit bound')
+for mobility = 0, 10, 0.25 do
+	for deg = 0, 360, 5 do
+		local ax, az = math.cos(math.rad(deg)), math.sin(math.rad(deg))
+		local nx, ny, nz = Damage.swing(ax, 0, az, 1, 0, 0, mobility)
+		local engine = Damage.flankFactor(barFlank, ax, 0, az, nx, ny, nz)
+		truthy(engine <= Damage.flankFactor(barFlank, ax, 0, az, 1, 0, 0) + 1e-9, 'live-direction bound at mobility ' .. mobility .. ' deg ' .. deg)
+		if mobility >= 10 then
+			truthy(engine <= Damage.freshBound(barFlank) + 1e-9, 'fresh bound at deg ' .. deg)
+		end
+	end
+end
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end
