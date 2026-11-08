@@ -470,6 +470,128 @@ renderer:draw(1.5)
 eq(#glCalls, 0, 'nothing drawn when empty')
 renderer:shutdown()
 
+-- widget -----------------------------------------------------------------
+
+section('widget')
+local wunits = {
+	[10] = { defID = FUSION, team = 0, x = -96, y = 0, z = 0 },
+	[11] = { defID = FUSION, team = 0, x = 96, y = 0, z = 0 },
+}
+local wengine = fakeEngine(wunits)
+local activeCommand, mousePos, hoverUnit = nil, nil, nil
+local sounds, markers, camera = {}, { points = 0, lines = 0, erased = 0 }, {}
+local wapi = fakeApi()
+local timer = 0
+VFS = { Include = function(path) return dofile((path:gsub('^LuaUI/', ''))) end }
+WG = { BuilderQueueApi = wapi }
+Game = { mapSizeX = 8192, mapSizeZ = 8192 }
+GL = { ARRAY_BUFFER = 1, TRIANGLE_FAN = 6, LINE_LOOP = 2 }
+gl = fakeGl
+Spring = {
+	GetAllUnits = function()
+		local list = {}
+		for id in pairs(wunits) do list[#list + 1] = id end
+		table.sort(list)
+		return list
+	end,
+	GetUnitDefID = wengine.unitDefID,
+	GetUnitTeam = wengine.unitTeam,
+	GetUnitPosition = function(id) return wengine.unitPosition(id) end,
+	GetUnitHealth = function(id)
+		local h, mh, bp = wengine.unitHealth(id)
+		if not h then return nil end
+		return h, mh, 0, 0, bp
+	end,
+	GetUnitCollisionVolumeData = function() return nil end,
+	GetUnitBuildFacing = wengine.unitBuildFacing,
+	GetUnitArmored = wengine.unitArmored,
+	GetUnitFlanking = function(id, key)
+		local u = wunits[id]
+		if not u then return nil end
+		if key == 'dir' then return u.fx or 0, 0, u.fz or 1 end
+		if key == 'minDamage' then return 1 end
+		if key == 'maxDamage' then return 2 end
+		return 1
+	end,
+	GetMyTeamID = function() return 0 end,
+	GetMyAllyTeamID = function() return 0 end,
+	GetTeamAllyTeamID = function(team) return team <= 1 and 0 or 1 end,
+	GetUnitDefDimensions = dims,
+	GetActiveCommand = function()
+		if activeCommand then return 1, activeCommand, 20, 'build' end
+		return nil
+	end,
+	GetMouseState = function() return 100, 100 end,
+	TraceScreenRay = function(_, _, onlyCoords)
+		if onlyCoords then
+			if mousePos then return 'ground', mousePos end
+			return nil
+		end
+		if hoverUnit then return 'unit', hoverUnit end
+		return nil
+	end,
+	Pos2BuildPos = function(_, x, y, z) return x, y, z end,
+	GetBuildFacing = function() return 0 end,
+	GetSelectedUnits = function() return {} end,
+	GetTimer = function() return timer end,
+	DiffTimers = function(a, b, ms) return (a - b) * (ms and 1000 or 1) end,
+	WorldToScreenCoords = function() return 500, 500, 0.5 end,
+	GetViewGeometry = function() return 1000, 1000, 0, 0 end,
+	Echo = function() end,
+	PlaySoundFile = function(name) sounds[#sounds + 1] = name end,
+	MarkerAddPoint = function() markers.points = markers.points + 1 end,
+	MarkerAddLine = function() markers.lines = markers.lines + 1 end,
+	MarkerErasePosition = function() markers.erased = markers.erased + 1 end,
+	SetCameraTarget = function(x, y, z) camera.x, camera.y, camera.z = x, y, z end,
+	GetGameFrame = function() return 0 end,
+}
+local actions = {}
+widgetHandler = {
+	AddAction = function(_, name, fn) actions[name] = fn end,
+	RemoveAction = function(_, name) actions[name] = nil end,
+	RemoveWidget = function() end,
+}
+widget = {}
+dofile('Widgets/gui_chain_explosions/gui_chain_explosions.lua')
+eq(widget:Initialize(), true, 'widget initialises')
+local function updates(times)
+	for _ = 1, times do
+		timer = timer + 0.016
+		widget:Update(0.016)
+	end
+end
+updates(50)
+local state = widget._state
+truthy(state.scanned, 'initial scan done'); truthy(state.graph:has(10), 'first fusion registered'); truthy(state.graph:has(11), 'second fusion registered')
+activeCommand = -AFUS; mousePos = { 0, 0, 0 }
+updates(1)
+eq(state.placement.result.verdict, 'red', 'afus ghost between the fusions is red'); truthy(state.renderer.count > 0, 'instances uploaded')
+mousePos = nil
+updates(1)
+eq(state.placement.result, nil, 'cursor off the map clears the result'); eq(state.renderer.count, 0, 'instances cleared')
+activeCommand = nil
+wapi._cbs.added[1]('2_300_0', { unitDefId = AFUS, teamId = 1, positionX = 300, positionY = 0, positionZ = 0, rotation = 0 })
+updates(5)
+eq(#state.notifier:beacons(), 1, 'allied afus next to my fusion raises a pact beacon'); eq(sounds[1], 'beep4', 'beacon plays a sound')
+truthy(state.renderer.count > 0, 'beacon instances uploaded')
+actions.chain_explosions_share()
+eq(markers.points, 1, 'share drops a point'); truthy(markers.lines >= 1, 'share draws lines to my victims')
+actions.chain_explosions_jump()
+eq(camera.x, 300, 'jump moves the camera to the beacon')
+actions.chain_explosions_share()
+truthy(markers.erased >= 1, 'second press erases the markers')
+wapi._cbs.removed[1]('2_300_0', {})
+eq(#state.notifier:beacons(), 0, 'cancelled order retracts the beacon')
+widget:UnitTaken(10, FUSION, 0, 2)
+falsy(state.graph:has(10), 'unit taken by an enemy team is dropped')
+widget:UnitDamaged(4242, FUSION, 0, 10, false, 1, 1, 11, FUSION, 0)
+widget:UnitDestroyed(4242, FUSION, 0)
+hoverUnit = 11
+updates(20)
+truthy(state.seedResult, 'hovering a registered unit shows its cascade')
+widget:Shutdown()
+eq(actions.chain_explosions_jump, nil, 'actions removed on shutdown')
+
 if failures > 0 then
 	error(failures .. ' chain explosions tests failed')
 end

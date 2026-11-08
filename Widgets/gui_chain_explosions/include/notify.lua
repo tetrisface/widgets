@@ -26,9 +26,10 @@ local function collectMine(self, keys, nodes, tier, out)
 end
 
 local function decision(level, colour, node, victims)
-	local keys, certainCount = {}, 0
+	local keys, tiers, certainCount = {}, {}, 0
 	for _, victim in ipairs(victims) do
 		keys[#keys + 1] = victim.key
+		tiers[victim.key] = victim.tier
 		if victim.tier == 'certain' then
 			certainCount = certainCount + 1
 		end
@@ -37,6 +38,7 @@ local function decision(level, colour, node, victims)
 		level = level,
 		colour = colour,
 		victims = keys,
+		tiers = tiers,
 		certainCount = certainCount,
 		key = node.key,
 		x = node.x, y = node.y, z = node.z,
