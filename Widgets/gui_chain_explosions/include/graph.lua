@@ -208,10 +208,11 @@ local function readLive(self, node)
 	node.armorMultiple = (armored and multiple) or 1
 	local mode, dx, dy, dz, flankMin, flankMax = engine.unitFlanking(unitID)
 	if mode then
+		local flank = node.flank
 		if mode <= 0 then
-			node.flank = { min = 1, max = 1 }
+			flank.min, flank.max = 1, 1
 		else
-			node.flank = { min = flankMin, max = flankMax }
+			flank.min, flank.max = flankMin, flankMax
 			node.fx, node.fy, node.fz = dx, dy, dz
 		end
 	end

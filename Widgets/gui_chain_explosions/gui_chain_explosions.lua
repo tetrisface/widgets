@@ -126,12 +126,11 @@ local engine = {
 	unitBuildFacing = function(unitID) return Spring.GetUnitBuildFacing(unitID) end,
 	unitArmored = function(unitID) return Spring.GetUnitArmored(unitID) end,
 	unitFlanking = function(unitID)
-		local mode = Spring.GetUnitFlanking(unitID, 'mode')
+		local mode, _, flankMin, flankMax, dx, dy, dz = Spring.GetUnitFlanking(unitID)
 		if mode == nil then
 			return nil
 		end
-		local dx, dy, dz = Spring.GetUnitFlanking(unitID, 'dir')
-		return mode, dx, dy, dz, Spring.GetUnitFlanking(unitID, 'minDamage'), Spring.GetUnitFlanking(unitID, 'maxDamage')
+		return mode, dx, dy, dz, flankMin, flankMax
 	end,
 	isAlliedTeam = isAllied,
 }

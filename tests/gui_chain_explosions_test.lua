@@ -263,6 +263,10 @@ gh:setFinished(2)
 truthy(gh.topologyVersion > th, 'finishing a building bumps the topology version')
 th = gh.topologyVersion; gh:remove(1)
 truthy(gh.topologyVersion > th, 'removal bumps the topology version')
+-- a refresh updates the flank bounds in place instead of allocating a table per sweep
+local flankTable = gh.nodes[2].flank
+gh:refresh(2)
+eq(gh.nodes[2].flank, flankTable, 'flank table reused across refreshes')
 
 -- cascade ----------------------------------------------------------------
 
@@ -612,13 +616,11 @@ Spring = {
 	GetUnitCollisionVolumeData = function() return nil end,
 	GetUnitBuildFacing = wengine.unitBuildFacing,
 	GetUnitArmored = wengine.unitArmored,
+	-- unkeyed form only: mode, moveFactor, minDamage, maxDamage, dirX, dirY, dirZ, mobility
 	GetUnitFlanking = function(id, key)
 		local u = wunits[id]
-		if not u then return nil end
-		if key == 'dir' then return u.fx or 0, 0, u.fz or 1 end
-		if key == 'minDamage' then return 1 end
-		if key == 'maxDamage' then return 2 end
-		return 1
+		if not u or key ~= nil then return nil end
+		return 1, 0.01, 1, 1.5, u.fx or 0, 0, u.fz or 1, 10
 	end,
 	GetMyTeamID = function() return 0 end,
 	GetMyAllyTeamID = function() return 0 end,
@@ -670,6 +672,7 @@ end
 updates(50)
 local state = widget._state
 truthy(state.scanned, 'initial scan done'); truthy(state.graph:has(10), 'first fusion registered'); truthy(state.graph:has(11), 'second fusion registered')
+eq(state.graph.nodes[11].flank.max, 1.5, 'flank bounds read through the unkeyed call')
 activeCommand = -AFUS; mousePos = { 0, 0, 0 }
 updates(1)
 eq(state.placement.result.verdict, 'red', 'afus ghost between the fusions is red'); truthy(state.renderer.count > 0, 'instances uploaded')
