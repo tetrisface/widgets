@@ -312,6 +312,8 @@ eq(Cascade.run(gv, { [1] = true }, 'planned', 'possible')[2], nil, 'fresh victim
 gv:onHit(2)
 truthy(Cascade.run(gv, { [1] = true }, 'planned', 'possible')[2], 'hit victim facing away may die')
 eq(Cascade.run(gv, { [1] = true }, 'planned', 'certain')[2], nil, 'hit victim does not certainly die')
+-- key order: numbers ascending before strings, without converting keys to strings
+truthy(Cascade.keyLess(9, 12), 'numbers compare numerically'); truthy(Cascade.keyLess(12, 'q1'), 'numbers sort before strings'); falsy(Cascade.keyLess('q1', 9), 'strings sort after numbers')
 -- components: two afus 160 apart kill each other (8745 >= 7900) and share a component; the fusion at 400 is killed (7378) but cannot kill back (530)
 local u5 = { [1] = { defID = AFUS, team = 0, x = 0, y = 0, z = 0 }, [2] = { defID = AFUS, team = 0, x = 160, y = 0, z = 0 }, [3] = { defID = FUSION, team = 0, x = 400, y = 0, z = 0 } }
 local g5 = Graph.new(defs, fakeEngine(u5)); for k in pairs(u5) do g5:addUnit(k, true) end
@@ -380,6 +382,11 @@ local g10 = Graph.new(defs, fakeEngine({}))
 for i = 1, 5 do g10:addQueued('q' .. i, FUSION, 0, 96 * i, 0, 0, 0) end
 local r10 = Placement.new(g10, Cascade):evaluate(g10:ghost(AFUS, 0, 0, 0, 0, 0))
 eq(r10.verdict, 'red', 'queued fusions die'); eq(r10.certainCount, 5, 'all five queued fusions')
+-- victim lists come out in key order: unit ids ascending, then queued keys
+local u10b = { [12] = { defID = FUSION, team = 0, x = 96, y = 0, z = 0 }, [9] = { defID = FUSION, team = 0, x = -96, y = 0, z = 0 } }
+local g10b = Graph.new(defs, fakeEngine(u10b)); g10b:addUnit(12, true); g10b:addUnit(9, true); g10b:addQueued('q1', FUSION, 0, 0, 0, 96, 0)
+local r10b = Placement.new(g10b, Cascade):evaluate(g10b:ghost(AFUS, 0, 0, 0, 0, 0))
+eq(r10b.certain[1], 9, 'lowest unit id first'); eq(r10b.certain[2], 12, 'unit ids ascending'); eq(r10b.certain[3], 'q1', 'queued keys last')
 -- evaluateNode on a registered allied afus gives the ghost's verdict and leaves the graph intact
 u8[3] = { defID = AFUS, team = 1, x = 0, y = 0, z = 0 }; g8:addUnit(3, true)
 local rn = Placement.new(g8, Cascade):evaluateNode(3)

@@ -23,12 +23,12 @@ function Placement.new(graph, cascade, versionOf)
 	}, Placement)
 end
 
-local function sortedList(set)
+local function sortedList(set, keyLess)
 	local list = {}
 	for key in pairs(set) do
 		list[#list + 1] = key
 	end
-	table.sort(list, function(a, b) return tostring(a) < tostring(b) end)
+	table.sort(list, keyLess)
 	return list
 end
 
@@ -121,7 +121,8 @@ local function buildResult(self, ctx, partial)
 			possibleSet[key] = true
 		end
 	end
-	local certain, possible = sortedList(certainSet), sortedList(possibleSet)
+	local keyLess = self.cascade.keyLess
+	local certain, possible = sortedList(certainSet, keyLess), sortedList(possibleSet, keyLess)
 	local result = {
 		verdict = verdictOf(#certain, #possible, ctx.doomed),
 		certain = certain,

@@ -182,12 +182,22 @@ local function reverseReach(nodes, startKeys, mode)
 	return members
 end
 
+-- Deterministic key order without string conversions: unit ids ascending,
+-- then queued-order keys.
+function Cascade.keyLess(a, b)
+	local aNumber, bNumber = type(a) == 'number', type(b) == 'number'
+	if aNumber ~= bNumber then
+		return aNumber
+	end
+	return a < b
+end
+
 local function sortedKeys(set)
 	local keys = {}
 	for key in pairs(set) do
 		keys[#keys + 1] = key
 	end
-	table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+	table.sort(keys, Cascade.keyLess)
 	return keys
 end
 
