@@ -36,6 +36,7 @@ function Graph.new(defs, engine)
 		cells = {},
 		cellSize = cellSize,
 		version = 0,
+		topologyVersion = 0,
 	}, Graph)
 end
 
@@ -228,11 +229,18 @@ local function liveShape(self, unitID, info)
 	return Volume.fromLive(sx, sy, sz, ox, oy, oz, volumeType, primaryAxis)
 end
 
+-- version counts every change, topologyVersion only structural ones (nodes
+-- added, removed, promoted or finished); live values move version alone.
+local function bumpStructural(self)
+	self.version = self.version + 1
+	self.topologyVersion = self.topologyVersion + 1
+end
+
 local function register(self, node)
 	self.nodes[node.key] = node
 	gridAdd(self, node)
 	connect(self, node, true)
-	self.version = self.version + 1
+	bumpStructural(self)
 end
 
 function Graph:addUnit(unitID, finished)
@@ -324,7 +332,7 @@ function Graph:promote(queuedKey, unitID)
 		other.out[queuedKey] = nil
 	end
 	readLive(self, node)
-	self.version = self.version + 1
+	bumpStructural(self)
 	return node
 end
 
@@ -336,7 +344,7 @@ function Graph:remove(key)
 	disconnect(self, node)
 	gridRemove(self, node)
 	self.nodes[key] = nil
-	self.version = self.version + 1
+	bumpStructural(self)
 end
 
 function Graph:setFinished(key)
@@ -348,7 +356,7 @@ function Graph:setFinished(key)
 	if node.unitID then
 		readLive(self, node)
 	end
-	self.version = self.version + 1
+	bumpStructural(self)
 end
 
 function Graph:refresh(key)

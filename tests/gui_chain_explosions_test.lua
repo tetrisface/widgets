@@ -255,6 +255,14 @@ uh[2].health = 2000; gh:refresh(2)
 eq(gh.version, vh, 'construction progress does not bump the version'); eq(gh.nodes[2].health, 2000, 'construction health tracked')
 uh[1].health = 2000; gh:refresh(1)
 truthy(gh.version > vh, 'large health change bumps the version')
+-- structural changes bump the topology version too; live refreshes and hits do not
+local th = gh.topologyVersion
+gh:onHit(1); uh[1].health = 1000; gh:refresh(1)
+eq(gh.topologyVersion, th, 'hits and health changes leave the topology version')
+gh:setFinished(2)
+truthy(gh.topologyVersion > th, 'finishing a building bumps the topology version')
+th = gh.topologyVersion; gh:remove(1)
+truthy(gh.topologyVersion > th, 'removal bumps the topology version')
 
 -- cascade ----------------------------------------------------------------
 
@@ -413,6 +421,20 @@ local first = evn:evaluateNode(3)
 eq(evn:evaluateNode(3).certainCount, first.certainCount, 'node evaluation repeats')
 falsy(evn:evaluateNode(3, function() return true end).partial, 'memoised node evaluation completes under a budget')
 eq(evn:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0)).verdict, single.verdict, 'ghost verdict unaffected by node evaluations')
+-- the memo follows a caller-supplied version: a graph version bump alone keeps it, a new caller version flushes it
+local epoch, runsE = 1, 0
+local countingE = setmetatable({ run = function(...) runsE = runsE + 1; return Cascade.run(...) end }, { __index = Cascade })
+local evE = Placement.new(g8, countingE, function() return epoch end)
+evE:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
+local coldRuns = runsE
+u8[1].health = 1000; g8:refresh(1)
+evE:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
+truthy(runsE - coldRuns < coldRuns, 'a graph version bump alone keeps the memo')
+epoch = 2
+local warmRuns = runsE
+evE:evaluate(g8:ghost(WIND, 0, 0, 200, 0, 0))
+eq(runsE - warmRuns, coldRuns, 'a new caller version recomputes the base cascades')
+u8[1].health = nil; g8:refresh(1)
 
 -- queue feed -------------------------------------------------------------
 
@@ -640,7 +662,7 @@ updates(1)
 eq(state.placement.result, nil, 'cursor off the map clears the result'); eq(state.renderer.count, 0, 'instances cleared')
 -- with no time budget the verdict arrives partial and is resumed over the next updates
 widget._config.placementBudgetMs = 0
-state.graph.version = state.graph.version + 1
+state.graph.version = state.graph.version + 1; state.graph.topologyVersion = state.graph.topologyVersion + 1
 mousePos = { 0, 0, 0 }
 updates(1)
 truthy(state.placement.result.partial, 'first update gives a partial verdict'); eq(state.placement.result.verdict, 'red', 'own cascade already red')
@@ -683,6 +705,30 @@ widget:UnitDestroyed(4242, FUSION, 0)
 hoverUnit = 11
 updates(20)
 truthy(state.seedResult, 'hovering a registered unit shows its cascade')
+-- live damage is coalesced: a hit keeps the shown cascade until liveRefreshSeconds pass, a new building refreshes it at once
+local shown = state.seedResult
+wunits[11].health = 1000
+widget:UnitDamaged(11, FUSION, 1, 2800, false, 1, 1, nil)
+updates(3)
+eq(state.seedResult, shown, 'a hit within the hold keeps the shown cascade')
+updates(70)
+truthy(state.seedResult ~= shown, 'the hold expiring refreshes the cascade')
+shown = state.seedResult
+wunits[11].health = 1500
+widget:UnitDamaged(11, FUSION, 1, 500, false, 1, 1, nil)
+wunits[31] = { defID = FUSION, team = 0, x = 96, y = 0, z = 200 }
+widget:UnitCreated(31, FUSION, 0, nil)
+updates(1)
+truthy(state.seedResult ~= shown, 'a new building refreshes the cascade at once')
+hoverUnit = nil; activeCommand = -AFUS; mousePos = { 0, 0, 0 }
+updates(5)
+local verdict = state.placement.result
+wunits[11].health = 1000
+widget:UnitDamaged(11, FUSION, 1, 500, false, 1, 1, nil)
+updates(3)
+eq(state.placement.result, verdict, 'a hit within the hold keeps the placement verdict')
+activeCommand = nil; mousePos = nil
+updates(1)
 widget:Shutdown()
 eq(actions.chain_explosions_jump, nil, 'actions removed on shutdown')
 

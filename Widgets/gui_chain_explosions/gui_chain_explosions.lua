@@ -21,6 +21,7 @@ local Config = {
 	shareSeconds = 60,
 	workBudgetMs = 1,
 	placementBudgetMs = 2,
+	liveRefreshSeconds = 1,
 	overview = false,
 }
 
@@ -73,6 +74,8 @@ local state = {
 	overviewVersion = nil,
 	shared = nil,
 	sweep = { keys = {}, index = 1 },
+	epoch = 0,
+	seen = { version = nil, topologyVersion = nil, at = 0 },
 	dirty = false,
 	debug = false,
 	debugTimer = 0,
@@ -87,6 +90,24 @@ end
 
 local function markDirty()
 	state.dirty = true
+end
+
+-- Derived state (placement cache and memo, seed view, overview) is keyed on
+-- an epoch rather than the graph version. Structural changes advance it at
+-- once; live changes (health, armour facing) at most once per
+-- liveRefreshSeconds, so a base under fire does not recompute every frame.
+local function advanceEpoch()
+	local graph, seen = state.graph, state.seen
+	if graph.version == seen.version then
+		return
+	end
+	local structural = graph.topologyVersion ~= seen.topologyVersion
+	local t = now()
+	if not structural and t - seen.at < Config.liveRefreshSeconds then
+		return
+	end
+	state.seen = { version = graph.version, topologyVersion = graph.topologyVersion, at = t }
+	state.epoch = state.epoch + 1
 end
 
 local function isAllied(team)
@@ -281,11 +302,11 @@ local function resume(co)
 end
 
 local function stepOverview()
-	if not Config.overview or state.overview.version == state.graph.version then
+	if not Config.overview or state.overview.version == state.epoch then
 		return false
 	end
 	if not state.overviewCo then
-		state.overviewVersion = state.graph.version
+		state.overviewVersion = state.epoch
 		state.overviewCo = coroutine.create(overviewPass)
 	end
 	if resume(state.overviewCo) then
@@ -340,8 +361,8 @@ local function activeBuildDef()
 end
 
 local function cachedEvaluation(cell, defID, bx, by, bz, facing)
-	if state.cache.version ~= state.graph.version then
-		state.cache = { version = state.graph.version, results = {} }
+	if state.cache.version ~= state.epoch then
+		state.cache = { version = state.epoch, results = {} }
 	end
 	local cached = state.cache.results[cell]
 	if cached then
@@ -447,7 +468,7 @@ local function currentSeeds(dt)
 		parts[#parts + 1] = tostring(seed)
 	end
 	table.sort(parts)
-	return seeds, table.concat(parts, ',') .. '@' .. state.graph.version
+	return seeds, table.concat(parts, ',') .. '@' .. state.epoch
 end
 
 local function updateSeeds(dt)
@@ -672,7 +693,6 @@ local function sweepHealth()
 		end
 		sweep.index = 1
 	end
-	local version = state.graph.version
 	for _ = 1, math.ceil(#sweep.keys / 30) do
 		local key = sweep.keys[sweep.index]
 		if key == nil then
@@ -680,9 +700,6 @@ local function sweepHealth()
 		end
 		state.graph:refresh(key)
 		sweep.index = sweep.index + 1
-	end
-	if state.graph.version ~= version then
-		markDirty()
 	end
 end
 
@@ -694,7 +711,7 @@ function widget:Initialize()
 	state.startTimer = Spring.GetTimer()
 	state.defs = Defs.new(UnitDefs, WeaponDefNames, Spring.GetUnitDefDimensions)
 	state.graph = Graph.new(state.defs, engine)
-	state.evaluator = Placement.new(state.graph, Cascade)
+	state.evaluator = Placement.new(state.graph, Cascade, function() return state.epoch end)
 	state.notifier = Notify.new(Config, myTeam, state.defs)
 	state.renderer = Render.new(gl, GL, Spring.Echo)
 	state.feed = QueueFeed.new(state.defs, isAllied, feedHandlers)
@@ -723,6 +740,7 @@ function widget:Shutdown()
 end
 
 function widget:Update(dt)
+	advanceEpoch()
 	runWorker()
 	updatePlacement()
 	updateSeeds(dt)
@@ -805,11 +823,7 @@ function widget:UnitLeftLos(unitID)
 end
 
 function widget:UnitDamaged(unitID)
-	local version = state.graph.version
 	state.graph:onHit(unitID)
-	if state.graph.version ~= version then
-		markDirty()
-	end
 end
 
 -- drawing --------------------------------------------------------------------

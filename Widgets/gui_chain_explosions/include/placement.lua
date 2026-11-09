@@ -1,8 +1,10 @@
 -- luacheck: globals setmetatable
 -- Placement verdict: what a planned building newly dooms, and whether an
 -- existing chain dooms it. Always evaluated in planned mode. Base cascades
--- (without the subject) are memoised per graph version and shared across
--- cells. A caller may pass a budget predicate; the result then comes back
+-- (without the subject) are memoised per version and shared across cells;
+-- the version comes from `versionOf` (the graph version by default), which
+-- lets a caller hold the memo across live-value changes it chooses to
+-- absorb. A caller may pass a budget predicate; the result then comes back
 -- partial with a `resume` continuation that carries the components and the
 -- subject's own cascades forward instead of recomputing them.
 
@@ -11,10 +13,11 @@ Placement.__index = Placement
 
 local TIERS = { 'certain', 'possible' }
 
-function Placement.new(graph, cascade)
+function Placement.new(graph, cascade, versionOf)
 	return setmetatable({
 		graph = graph,
 		cascade = cascade,
+		versionOf = versionOf or function() return graph.version end,
 		memo = {},
 		memoVersion = nil,
 	}, Placement)
@@ -54,9 +57,10 @@ end
 -- not memoised and the budget says stop; at least one state is computed per
 -- call so a tight budget still makes progress.
 local function baseState(self, rep, tier, context, budget)
-	if self.memoVersion ~= self.graph.version then
+	local version = self.versionOf()
+	if self.memoVersion ~= version then
 		self.memo = {}
-		self.memoVersion = self.graph.version
+		self.memoVersion = version
 	end
 	local key = context .. tostring(rep) .. ':' .. tier
 	local hit = self.memo[key]
@@ -85,7 +89,7 @@ local function newContext(self, subject, context, isNode)
 		subject = subject,
 		context = context,
 		isNode = isNode,
-		version = graph.version,
+		version = self.versionOf(),
 		comps = cascade.components(graph, startKeys, 'planned'),
 		base = {},
 		processed = 0,
@@ -197,7 +201,7 @@ function Placement:resumeContext(ctx, shouldStop)
 		end
 		self.graph:detachGhost(subject)
 	end
-	if ctx.version ~= self.graph.version then
+	if ctx.version ~= self.versionOf() then
 		ctx = newContext(self, subject, ctx.context, ctx.isNode)
 	end
 	local result = advance(self, ctx, shouldStop)
