@@ -641,7 +641,8 @@ Spring = {
 	end,
 	Pos2BuildPos = function(_, x, y, z) return x, y, z end,
 	GetBuildFacing = function() return 0 end,
-	GetSelectedUnits = function() return {} end,
+	-- the handler diffs the selection every frame and fires SelectionChanged; the widget must not poll it
+	GetSelectedUnits = function() error('selection polled') end,
 	GetTimer = function() return timer end,
 	DiffTimers = function(a, b, ms) return (a - b) * (ms and 1000 or 1) end,
 	WorldToScreenCoords = function() return 500, 500, 0.5 end,
@@ -721,6 +722,12 @@ widget:UnitGiven(11, FUSION, 1, 0)
 eq(state.graph.nodes[11].team, 1, 'given unit carries the new team')
 widget:UnitDamaged(4242, FUSION, 0, 10, false, 1, 1, 11, FUSION, 0)
 widget:UnitDestroyed(4242, FUSION, 0)
+widget:SelectionChanged({ 11 })
+updates(1)
+truthy(state.seedResult, 'selecting a registered unit shows its cascade')
+widget:SelectionChanged({})
+updates(1)
+eq(state.seedResult, nil, 'clearing the selection clears the view')
 hoverUnit = 11
 updates(20)
 truthy(state.seedResult, 'hovering a registered unit shows its cascade')

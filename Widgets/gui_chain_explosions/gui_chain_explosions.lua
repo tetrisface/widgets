@@ -49,7 +49,6 @@ local VERDICT = {
 local ACTIONS = { 'chain_explosions_overview', 'chain_explosions_jump', 'chain_explosions_share', 'chain_explosions_debug' }
 local SCAN_BATCH = 8
 local OVERVIEW_BATCH = 8
-local SELECTION_POLL_SECONDS = 0.2
 local DEBUG_ECHO_SECONDS = 5
 local MINIMAP_RING_RADIUS = 160
 
@@ -66,8 +65,8 @@ local state = {
 	cache = { version = nil, results = {} },
 	hover = { key = nil, since = 0 },
 	selection = {},
-	selectionTimer = 0,
-	seedSig = nil,
+	selectionVersion = 0,
+	seedView = { hover = nil, selection = nil, epoch = nil },
 	seedResult = nil,
 	overview = { version = nil, counts = {} },
 	overviewCo = nil,
@@ -447,46 +446,44 @@ local function hoveredKey()
 	return nil
 end
 
-local function currentSeeds(dt)
+-- The hovered node once the cursor has dwelt on it, or nil.
+local function armedHover(dt)
 	local key = hoveredKey()
 	if key ~= state.hover.key then
 		state.hover.key = key
 		state.hover.since = 0
 	end
 	state.hover.since = state.hover.since + dt
-	local seeds, parts = {}, {}
 	if key and state.hover.since >= Config.hoverDwellSeconds then
-		seeds[key] = true
+		return key
+	end
+	return nil
+end
+
+-- Recomputed only when one of its inputs changes: the armed hover, the
+-- selection (SelectionChanged, which the handler fires from its own diff)
+-- or the epoch.
+local function updateSeeds(dt)
+	local hover, view = armedHover(dt), state.seedView
+	if hover == view.hover and state.selectionVersion == view.selection and state.epoch == view.epoch then
+		return
+	end
+	state.seedView = { hover = hover, selection = state.selectionVersion, epoch = state.epoch }
+	local seeds = {}
+	if hover then
+		seeds[hover] = true
 	end
 	for _, unitID in ipairs(state.selection) do
 		if state.graph:has(unitID) then
 			seeds[unitID] = true
 		end
 	end
-	for seed in pairs(seeds) do
-		parts[#parts + 1] = tostring(seed)
-	end
-	table.sort(parts)
-	return seeds, table.concat(parts, ',') .. '@' .. state.epoch
-end
-
-local function updateSeeds(dt)
-	local seeds, sig = currentSeeds(dt)
-	if sig == state.seedSig then
+	local result = next(seeds) and seedCascades(seeds) or nil
+	if result == nil and state.seedResult == nil then
 		return
 	end
-	state.seedSig = sig
-	state.seedResult = next(seeds) and seedCascades(seeds) or nil
+	state.seedResult = result
 	markDirty()
-end
-
-local function pollSelection(dt)
-	state.selectionTimer = state.selectionTimer + dt
-	if state.selectionTimer < SELECTION_POLL_SECONDS then
-		return
-	end
-	state.selectionTimer = 0
-	state.selection = Spring.GetSelectedUnits() or {}
 end
 
 -- beacons and sharing --------------------------------------------------------
@@ -746,7 +743,6 @@ function widget:Update(dt)
 	updatePlacement()
 	updateSeeds(dt)
 	updateBeacons(dt)
-	pollSelection(dt)
 	debugEcho(dt)
 	if state.dirty then
 		rebuildInstances()
@@ -760,6 +756,7 @@ end
 
 function widget:SelectionChanged(selection)
 	state.selection = selection or {}
+	state.selectionVersion = state.selectionVersion + 1
 end
 
 local function addLiveUnit(unitID)
