@@ -533,10 +533,15 @@ eq(erase[1].kind, 'erase', 'erase intents'); eq(#erase, 3, 'point plus both line
 
 section('render')
 local Render = dofile('Widgets/gui_chain_explosions/include/render_gl4.lua')
-local flat, flatCount = Render.pack({ { x = 1, y = 2, z = 3, radius = 48, colour = Render.COLOUR.red, kind = Render.KIND.solid, pulse = 1, phase = 0 } })
-eq(flatCount, 1, 'one instance'); eq(#flat, 12, 'twelve floats per instance'); eq(flat[4], 48, 'radius in posscale.w'); eq(flat[9], 0, 'kind in params.x'); eq(flat[10], 1, 'pulse in params.y')
-local glCalls = {}
-local glObject = setmetatable({}, { __index = function(_, name) return function(_, a) glCalls[#glCalls + 1] = name .. ':' .. tostring(a); return true end end })
+-- an instance buffer writes twelve floats per instance into one array it keeps across resets
+local buffer = Render.newBuffer()
+buffer:add(1, 2, 3, 48, Render.COLOUR.red, Render.KIND.solid, 1, 0)
+eq(buffer.count, 1, 'one instance'); eq(#buffer.flat, 12, 'twelve floats per instance'); eq(buffer.flat[4], 48, 'radius in posscale.w'); eq(buffer.flat[9], 0, 'kind in params.x'); eq(buffer.flat[10], 1, 'pulse in params.y')
+local flatBefore = buffer.flat
+buffer:reset(); buffer:add(4, 5, 6, 10, Render.COLOUR.teal, Render.KIND.reach, 0, 0)
+eq(buffer.flat, flatBefore, 'reset keeps the array'); eq(buffer.count, 1, 'count restarts'); eq(buffer.flat[1], 4, 'slots are overwritten')
+local glCalls, lastUpload = {}, nil
+local glObject = setmetatable({}, { __index = function(_, name) return function(_, a, b, c, d, e) glCalls[#glCalls + 1] = name .. ':' .. tostring(a); if name == 'Upload' then lastUpload = { a, b, c, d, e } end; return true end end })
 local fakeShader = setmetatable({ shaderObj = 1 }, { __index = function(_, name) return function() glCalls[#glCalls + 1] = 'shader:' .. name; return true end end })
 local fakeGl = {
 	GetVBO = function() return glObject end,
@@ -548,10 +553,14 @@ local fakeGl = {
 }
 local renderer = Render.new(fakeGl, { ARRAY_BUFFER = 1, TRIANGLE_FAN = 6 }, function() end)
 truthy(renderer:init(), 'renderer initialises'); eq(renderer.capacity, 2048, 'initial capacity')
-local many = {}
-for i = 1, 2049 do many[i] = { x = i, y = 0, z = 0, radius = 10, colour = Render.COLOUR.teal, kind = Render.KIND.overview, pulse = 0, phase = 0 } end
-renderer:upload(Render.pack(many))
+local many = Render.newBuffer()
+for i = 1, 2049 do many:add(i, 0, 0, 10, Render.COLOUR.teal, Render.KIND.overview, 0, 0) end
+renderer:upload(many.flat, many.count)
 eq(renderer.capacity, 4096, 'buffer grows past capacity'); eq(renderer.count, 2049, 'all instances kept')
+-- after a reset the array still holds the old tail; only the live range is uploaded
+many:reset(); many:add(1, 0, 0, 10, Render.COLOUR.teal, Render.KIND.overview, 0, 0)
+renderer:upload(many.flat, many.count)
+eq(renderer.count, 1, 'count follows the live range'); eq(lastUpload[5], 12, 'upload stops at the live range')
 glCalls = {}
 renderer:draw(1.5)
 truthy(#glCalls > 0, 'draw issues GL calls')

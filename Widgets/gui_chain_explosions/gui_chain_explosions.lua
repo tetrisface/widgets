@@ -577,60 +577,60 @@ end
 
 -- instances ------------------------------------------------------------------
 
-local function addRing(items, x, y, z, radius, kind, colour, pulse)
-	items[#items + 1] = { x = x, y = y, z = z, radius = radius, colour = colour, kind = kind, pulse = pulse, phase = 0 }
+local function addRing(buffer, x, y, z, radius, kind, colour, pulse)
+	buffer:add(x, y, z, radius, colour, kind, pulse, 0)
 end
 
-local function addVictims(items, certainKeys, possibleKeys, pulse)
+local function addVictims(buffer, certainKeys, possibleKeys, pulse)
 	local nodes = state.graph.nodes
 	for _, key in ipairs(certainKeys) do
 		local node = nodes[key]
 		if node then
-			addRing(items, node.x, node.y, node.z, node.footRadius, KIND.solid, COLOUR.red, pulse)
+			addRing(buffer, node.x, node.y, node.z, node.footRadius, KIND.solid, COLOUR.red, pulse)
 		end
 	end
 	for _, key in ipairs(possibleKeys) do
 		local node = nodes[key]
 		if node then
-			addRing(items, node.x, node.y, node.z, node.footRadius, KIND.hollow, COLOUR.red, pulse)
+			addRing(buffer, node.x, node.y, node.z, node.footRadius, KIND.hollow, COLOUR.red, pulse)
 		end
 	end
 end
 
-local function addPlacement(items)
+local function addPlacement(buffer)
 	local placement = state.placement
 	if not placement.result then
 		return
 	end
-	addVictims(items, placement.result.certain, placement.result.possible, 2)
+	addVictims(buffer, placement.result.certain, placement.result.possible, 2)
 	local ghost = placement.ghost
 	if ghost.explosion then
-		addRing(items, ghost.x, ghost.y, ghost.z, ghost.explosion.R, KIND.reach, REACH_COLOUR, 0)
+		addRing(buffer, ghost.x, ghost.y, ghost.z, ghost.explosion.R, KIND.reach, REACH_COLOUR, 0)
 	end
 	local verdict = VERDICT[placement.result.verdict]
-	addRing(items, ghost.x, ghost.y, ghost.z, ghost.footRadius + 8, KIND.verdict, verdict.colour, verdict.pulse)
+	addRing(buffer, ghost.x, ghost.y, ghost.z, ghost.footRadius + 8, KIND.verdict, verdict.colour, verdict.pulse)
 end
 
-local function addSeeds(items)
+local function addSeeds(buffer)
 	local seedResult = state.seedResult
 	if not seedResult then
 		return
 	end
-	addVictims(items, seedResult.certain, seedResult.possible, 0.5)
+	addVictims(buffer, seedResult.certain, seedResult.possible, 0.5)
 	for key in pairs(seedResult.seeds) do
 		local node = state.graph.nodes[key]
 		if node and node.explosion then
-			addRing(items, node.x, node.y, node.z, node.explosion.R, KIND.reach, REACH_COLOUR, 0)
+			addRing(buffer, node.x, node.y, node.z, node.explosion.R, KIND.reach, REACH_COLOUR, 0)
 		end
 	end
 end
 
-local function addBeacons(items)
+local function addBeacons(buffer)
 	for _, beacon in ipairs(state.notifier:beacons()) do
 		local d = beacon.decision
 		local info = state.defs:get(d.defID)
 		local verdict = VERDICT[d.colour]
-		addRing(items, d.x, d.y, d.z, (info and info.footRadius or 48) + 8, KIND.verdict, verdict.colour, 3)
+		addRing(buffer, d.x, d.y, d.z, (info and info.footRadius or 48) + 8, KIND.verdict, verdict.colour, 3)
 		local certain, possible = {}, {}
 		for _, key in ipairs(d.victims) do
 			if d.tiers[key] == 'certain' then
@@ -639,7 +639,7 @@ local function addBeacons(items)
 				possible[#possible + 1] = key
 			end
 		end
-		addVictims(items, certain, possible, 1)
+		addVictims(buffer, certain, possible, 1)
 	end
 end
 
@@ -656,7 +656,7 @@ local function overviewColour(count)
 	return nil
 end
 
-local function addOverview(items)
+local function addOverview(buffer)
 	if not Config.overview then
 		return
 	end
@@ -664,20 +664,21 @@ local function addOverview(items)
 		local node = state.graph.nodes[key]
 		local colour = overviewColour(count)
 		if node and colour then
-			addRing(items, node.x, node.y, node.z, node.footRadius + 4, KIND.overview, colour, 0)
+			addRing(buffer, node.x, node.y, node.z, node.footRadius + 4, KIND.overview, colour, 0)
 		end
 	end
 end
 
 local function rebuildInstances()
-	local items = {}
-	addPlacement(items)
+	local buffer = state.buffer
+	buffer:reset()
+	addPlacement(buffer)
 	if not state.placement.result then
-		addSeeds(items)
+		addSeeds(buffer)
 	end
-	addBeacons(items)
-	addOverview(items)
-	state.renderer:upload(Render.pack(items))
+	addBeacons(buffer)
+	addOverview(buffer)
+	state.renderer:upload(buffer.flat, buffer.count)
 end
 
 -- health sweep ---------------------------------------------------------------
@@ -714,6 +715,7 @@ function widget:Initialize()
 	state.evaluator = Placement.new(state.graph, Cascade, function() return state.epoch end)
 	state.notifier = Notify.new(Config, myTeam, state.defs)
 	state.renderer = Render.new(gl, GL, Spring.Echo)
+	state.buffer = Render.newBuffer()
 	state.feed = QueueFeed.new(state.defs, isAllied, feedHandlers)
 	if not state.feed:attach(WG.BuilderQueueApi) then
 		Spring.Echo('Chain explosions: WG.BuilderQueueApi not found, queued build orders are not tracked')

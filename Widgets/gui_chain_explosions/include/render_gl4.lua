@@ -123,27 +123,36 @@ void main() {
 }
 ]]
 
-function Render.pack(items)
-	local flat = {}
-	local n = #items
-	for i = 1, n do
-		local item = items[i]
-		local colour = item.colour
-		local o = (i - 1) * FLOATS_PER_INSTANCE
-		flat[o + 1] = item.x
-		flat[o + 2] = item.y
-		flat[o + 3] = item.z
-		flat[o + 4] = item.radius
-		flat[o + 5] = colour[1]
-		flat[o + 6] = colour[2]
-		flat[o + 7] = colour[3]
-		flat[o + 8] = colour[4] or 1
-		flat[o + 9] = item.kind
-		flat[o + 10] = item.pulse or 0
-		flat[o + 11] = item.phase or 0
-		flat[o + 12] = 0
-	end
-	return flat, n
+-- One growing float array of instances, reused across rebuilds: once it has
+-- reached its working size a rebuild allocates nothing. Slots past `count`
+-- are stale and never uploaded.
+local Buffer = {}
+Buffer.__index = Buffer
+
+function Render.newBuffer()
+	return setmetatable({ flat = {}, count = 0 }, Buffer)
+end
+
+function Buffer:reset()
+	self.count = 0
+end
+
+function Buffer:add(x, y, z, radius, colour, kind, pulse, phase)
+	local flat = self.flat
+	local o = self.count * FLOATS_PER_INSTANCE
+	flat[o + 1] = x
+	flat[o + 2] = y
+	flat[o + 3] = z
+	flat[o + 4] = radius
+	flat[o + 5] = colour[1]
+	flat[o + 6] = colour[2]
+	flat[o + 7] = colour[3]
+	flat[o + 8] = colour[4] or 1
+	flat[o + 9] = kind
+	flat[o + 10] = pulse or 0
+	flat[o + 11] = phase or 0
+	flat[o + 12] = 0
+	self.count = self.count + 1
 end
 
 local Renderer = {}
@@ -220,7 +229,7 @@ function Renderer:upload(flat, count)
 		end
 		buildInstanceBuffer(self, capacity)
 	end
-	self.instanceVBO:Upload(flat)
+	self.instanceVBO:Upload(flat, -1, 0, 1, self.count * FLOATS_PER_INSTANCE)
 end
 
 function Renderer:draw(timeSeconds)
