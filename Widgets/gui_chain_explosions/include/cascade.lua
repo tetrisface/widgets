@@ -1,4 +1,4 @@
--- luacheck: globals dofile
+-- luacheck: globals dofile type
 -- Death-explosion cascade: the least fixed point of "a building dies when the
 -- damage accumulated from dead sources reaches its health". Damage only grows,
 -- so the result is independent of explosion order. Two tiers: certain applies
