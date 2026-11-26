@@ -59,6 +59,7 @@ local updateActiveMs     = 0
 local shieldRingVBO
 local shieldInstanceVBO
 local shieldVAO
+local instanceCapacity   = 0
 local shieldShader
 local maskModeUniform
 local pulseAlphaUniform
@@ -142,6 +143,23 @@ void main() {
 }
 ]]
 
+-- VBO definitions are immutable (LuaVBOImpl::Define), so growing means a new
+-- instance buffer and a new VAO.
+local function buildInstanceBuffer(capacity)
+  if shieldVAO then
+    shieldVAO:Delete()
+  end
+  if shieldInstanceVBO then
+    shieldInstanceVBO:Delete()
+  end
+  shieldInstanceVBO = gl.GetVBO(GL.ARRAY_BUFFER, true)
+  shieldInstanceVBO:Define(capacity, circleInstanceVBOLayout)
+  shieldVAO = gl.GetVAO()
+  shieldVAO:AttachVertexBuffer(shieldRingVBO, 0)
+  shieldVAO:AttachInstanceBuffer(shieldInstanceVBO)
+  instanceCapacity = capacity
+end
+
 local function initGL4()
   shieldRingVBO = gl.GetVBO(GL.ARRAY_BUFFER, true)
   local vboData = {}
@@ -157,13 +175,7 @@ local function initGL4()
   })
   shieldRingVBO:Upload(vboData)
 
-  -- Create instancing VBO (preallocate for 1000 instances)
-  shieldInstanceVBO = gl.GetVBO(GL.ARRAY_BUFFER, true)
-  shieldInstanceVBO:Define(1000, circleInstanceVBOLayout)
-
-  shieldVAO = gl.GetVAO()
-  shieldVAO:AttachVertexBuffer(shieldRingVBO, 0)
-  shieldVAO:AttachInstanceBuffer(shieldInstanceVBO)
+  buildInstanceBuffer(1000)
 
   local engineUniformBufferDefs = gl.LuaShader.GetEngineUniformBufferDefs()
   vsSrc = vsSrc:gsub("//__ENGINEUNIFORMBUFFERDEFS__", engineUniformBufferDefs)
@@ -247,16 +259,13 @@ local function UpdateShieldData()
   shields = {}
   nShields = 0
 
-  local shieldBuilderCheckUnitIds = Spring.GetSelectedUnits() or {}
-  local nShieldBuilderCheckUnitIds = #shieldBuilderCheckUnitIds
-
-  for k, _ in pairs(shieldBuilders) do
-    nShieldBuilderCheckUnitIds = nShieldBuilderCheckUnitIds + 1
-    shieldBuilderCheckUnitIds[nShieldBuilderCheckUnitIds] = k
+  -- Selected units join the candidate set, so a selected known builder is checked once
+  local selectedUnitIds = Spring.GetSelectedUnits()
+  for i = 1, #selectedUnitIds do
+    shieldBuilders[selectedUnitIds[i]] = true
   end
 
-  for n = 1, nShieldBuilderCheckUnitIds do
-    local shieldBuilderCheckUnitId = shieldBuilderCheckUnitIds[n]
+  for shieldBuilderCheckUnitId in pairs(shieldBuilders) do
     local cmds = GetUnitCommands(shieldBuilderCheckUnitId, 1000)
     local isShieldBuilder = false
     if cmds then
@@ -273,6 +282,7 @@ local function UpdateShieldData()
         end
       end
     end
+    -- clearing the current key mid-traversal is allowed by next()
     shieldBuilders[shieldBuilderCheckUnitId] = isShieldBuilder and true or nil
   end
 
@@ -314,6 +324,11 @@ local function UpdateShieldData()
     vbo[vboOffset + 12] = 0.0
   end
 
+  -- every shield plus one spare instance for the cursor ring
+  if nShields + 1 > instanceCapacity then
+    buildInstanceBuffer(math.max(2 * instanceCapacity, nShields + 1))
+  end
+
   if shieldInstanceVBO and nShields > 0 then
     shieldInstanceVBO:Upload(vbo)
   end
@@ -346,7 +361,7 @@ function widget:DrawWorld()
   -- Cursor ring for the shield about to be placed. Updated every frame,
   -- uploaded as one extra instance right after the offline range.
   local nCursor = 0
-  if activeShieldRadius and nShields < 1000 then
+  if activeShieldRadius then
     local mx, my = GetMouseState()
     local _, pos = TraceScreenRay(mx, my, true)
     if pos then
