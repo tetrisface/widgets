@@ -6,16 +6,28 @@ $repositoryRoot = Split-Path $PSScriptRoot -Parent
 # BAR-Widgets/Widgets/tetrisface is pinned to whatever upstream recorded, so any
 # `git submodule update` in BAR-Widgets silently reverts it and the linked widgets
 # disappear from the game mid-session.
-# Ordered by precedence: when both hold a widget, the community-widgets copy is linked.
-$sourceRoots = @('community-widgets', 'widgets-extra') | ForEach-Object { Join-Path $repositoryRoot $_ }
+# The hub folder holds everyone's widgets; only those whose manifest names $hubAuthor are linked.
+$hubAuthor = 'tetrisface'
+$hubRoot = [System.IO.Path]::GetFullPath((Join-Path $repositoryRoot 'BAR-Widgets/Widgets/community'))
+# Ordered by precedence: when several hold a widget, the first one's copy is linked.
+$sourceRoots = @($hubRoot) + (@('community-widgets', 'widgets-extra') | ForEach-Object { Join-Path $repositoryRoot $_ })
 $missingRoots = @($sourceRoots | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Container) })
 if ($missingRoots.Count -gt 0) {
     throw "Widget source checkout not found: $($missingRoots -join ', ')"
 }
 
+function Test-HubAuthor([System.IO.DirectoryInfo] $directory) {
+    $manifestPath = Join-Path $directory.FullName 'manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        return $false
+    }
+    (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).author -eq $hubAuthor
+}
+
 $widgetDirectories = $sourceRoots |
     ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory } |
     Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName ($_.Name + '.lua')) -PathType Leaf } |
+    Where-Object { $_.Parent.FullName -ne $hubRoot -or (Test-HubAuthor $_) } |
     Group-Object Name |
     ForEach-Object {
         if ($_.Count -gt 1) {
