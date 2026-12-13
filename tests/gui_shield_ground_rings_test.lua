@@ -1,5 +1,5 @@
 -- Run with: lua tests/gui_shield_ground_rings_test.lua
--- luacheck: globals UnitDefs Spring gl GL widget widgetHandler assert dofile error print tostring debug setmetatable
+-- luacheck: globals UnitDefs Spring gl GL CMD widget widgetHandler assert dofile error print tostring debug setmetatable
 
 local widgetPath = 'Widgets/gui_shield_ground_rings.lua'
 
@@ -63,6 +63,7 @@ local function fakeVAO()
 end
 
 GL = {}
+CMD = { INSERT = 1 }
 -- state calls like gl.Texture and gl.StencilFunc are no-ops
 gl = setmetatable({
 	GetVBO = fakeVBO,
@@ -72,7 +73,6 @@ gl = setmetatable({
 }, { __index = function() return function() end end })
 
 local teamShieldIds = {}
-local selectedUnitId
 local unitCommands = {}
 Spring = {
 	GetTimer = function() return 0 end,
@@ -80,8 +80,6 @@ Spring = {
 	GetMyTeamID = function() return 0 end,
 	GetTeamList = function() return { 0 } end,
 	GetTeamUnitsByDefs = function() return teamShieldIds end,
-	-- a fresh table per call, like the engine
-	GetSelectedUnits = function() return { selectedUnitId } end,
 	GetUnitCommands = function(unitID) return unitCommands[unitID] end,
 	GetActiveCommand = function() return nil, -ARMGATE end,
 	GetUnitDefID = function() return ARMGATE end,
@@ -127,15 +125,17 @@ teamShieldIds = ids
 widget:DrawWorld()
 assertEqual(drawnInstances, shieldCount + 1, 'draws every shield ring plus the cursor ring')
 
-local BUILDER = 9001
+local BUILDER, INSERTING_BUILDER = 9001, 9002
 teamShieldIds = {}
-selectedUnitId = BUILDER
 unitCommands[BUILDER] = {
 	{ id = -ARMGATE, params = { 0, 0, 0 } },
 	{ id = -ARMGATE, params = { 600, 0, 0 } },
 }
-widget:DrawWorld() -- the selected builder's queue makes it a known shield builder
+unitCommands[INSERTING_BUILDER] = { { id = -ARMGATE, params = { 1200, 0, 0 } } }
+widget:UnitCommand(BUILDER, nil, 0, -ARMGATE, { 600, 0, 0, 0 })
+widget:UnitCommand(INSERTING_BUILDER, nil, 0, CMD.INSERT, { 0, -ARMGATE, 0, 1200, 0, 0, 0 })
 widget:DrawWorld()
-assertEqual(drawnInstances, 2 + 1, 'draws a selected known builder\'s queued shields once plus the cursor ring')
+widget:DrawWorld()
+assertEqual(drawnInstances, 3 + 1, 'draws deselected builders\' queued shields once plus the cursor ring')
 
 print('All shield ground rings tests passed.')

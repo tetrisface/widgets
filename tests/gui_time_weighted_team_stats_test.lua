@@ -8,6 +8,8 @@ local Controls = dofile(ROOT .. 'controls.lua')
 local Layout = dofile(ROOT .. 'layout.lua')
 local GraphModel = dofile(ROOT .. 'graph_model.lua')
 local Theme = dofile(ROOT .. 'theme.lua')
+local StatsEngine = dofile(ROOT .. 'stats_engine.lua')
+local Live = dofile(ROOT .. 'live.lua')
 
 local failures = 0
 
@@ -56,8 +58,8 @@ end
 
 section('dropdown options')
 do
-	eq(values(Controls.AggregationOptions(10, 8)), '1,2,4,8', 'window sizes leaving two windows, plus the current one')
-	eq(values(Controls.AggregationOptions(6, 1)), '1,2', 'sizes leaving fewer than two windows are not offered')
+	eq(values(Controls.AggregationOptions(10, 8)), '1,2,4,8', 'window sizes with a complete window, plus the current one')
+	eq(values(Controls.AggregationOptions(3, 1)), '1,2', 'sizes without a complete window are not offered')
 	eq(values(Controls.AggregationOptions(0, 8)), '1,2,4,8', 'every size before the data is known')
 
 	local state = { graphMode = 'absolute', graphDeflated = true, groupByAlly = false, selectedAllyTeam = nil, windowAggregation = 4 }
@@ -70,6 +72,13 @@ do
 	eq(both[1].options[both[1].selected].short, 'Abs', 'graph mode shows its current value')
 	state.selectedAllyTeam = 1
 	eq(Controls.Dropdowns(state, { 0, 1 }, 40)[4].selected, 3, 'a selected ally team is marked')
+
+	local function side(allyID, gadgetAI) return { allyID = allyID, gadgetAI = gadgetAI } end
+	eq(Controls.DefaultAllyTeam({ side(0, false), side(1, true) }), 0, 'against a gadget AI, the players are shown')
+	eq(Controls.DefaultAllyTeam({ side(0, true), side(1, false) }), 1, 'whichever ally team the players are')
+	eq(Controls.DefaultAllyTeam({ side(0, false), side(1, false) }), nil, 'a game between players shows all')
+	eq(Controls.DefaultAllyTeam({ side(0, false), side(1, false), side(2, true) }), nil, 'with a third side, all')
+	eq(Controls.DefaultAllyTeam({ side(0, true), side(1, true) }), nil, 'gadget AIs against each other, all')
 end
 
 -- Text measures as 6 px per character at size 10.
@@ -216,7 +225,6 @@ do
 		{ data = { 1, 2, 3, 0.1 }, rawData = { 10, 20, 30, 1 } },
 		{ data = { 3, 2, 1, 0.1 }, rawData = { 30, 20, 10, 1 } },
 	}
-	eq(GraphModel.TrimTrailing(teams, 4), 3, 'a nearly empty last window is dropped')
 
 	local shape = GraphModel.Build(teams, 3, 'normalized', true, 4)
 	eq(shape.samples, 9, 'four samples per window gap')
@@ -262,6 +270,137 @@ do
 	local absolute, maxVal = GraphModel.Heights(teams, 3, 'absolute', true)
 	eq(maxVal, 40, 'time weighted absolute height is the raw total')
 	near(absolute[1][1] + absolute[2][1], 1, 1e-9, 'the tallest window reaches the top')
+end
+
+section('graph live end')
+do
+	local function teamsEndingAt(last)
+		return {
+			{ data = { 1, 3, 2, 5, 4, 2, last }, rawData = { 1, 3, 2, 5, 4, 2, last } },
+			{ data = { 2, 1, 4, 1, 3, 5, 2 }, rawData = { 2, 1, 4, 1, 3, 5, 2 } },
+		}
+	end
+	for _, mode in ipairs({ 'normalized', 'absolute', 'overlay' }) do
+		for smoothing = 0, 3 do
+			local wc, top = 7, 20
+			local start = GraphModel.TailStart(wc, smoothing)
+			local before = GraphModel.Build(teamsEndingAt(1), wc, mode, false, 4, smoothing, 1, top)
+			local after = GraphModel.Build(teamsEndingAt(9), wc, mode, false, 4, smoothing, 1, top)
+			local tail = GraphModel.Build(teamsEndingAt(9), wc, mode, false, 4, smoothing, start, top)
+			local steady, matches = true, true
+			for t = 1, 2 do
+				for i = 1, tail.firstSample do
+					steady = steady and before.bands[t].up[i] == after.bands[t].up[i]
+				end
+				for i = 1, tail.samples do
+					matches = matches and math.abs(tail.bands[t].up[i] - after.bands[t].up[tail.firstSample + i - 1]) < 1e-12
+				end
+			end
+			local label = mode .. ', smoothing ' .. smoothing
+			check(steady, label .. ': the live point leaves the graph before its end alone')
+			check(matches, label .. ': the live end matches a full build')
+		end
+	end
+end
+
+section('graph hover')
+do
+	-- Two players swap shares: 20/80 in the first window, 80/20 in the second.
+	local swap = {
+		{ data = { 2, 8 }, rawData = { 2, 8 } },
+		{ data = { 8, 2 }, rawData = { 8, 2 } },
+	}
+	local sharp = GraphModel.Build(swap, 2, 'normalized', false, 4, 0)
+	-- At 0.4 of the gap the drawn edge has climbed from 0.2 to 0.44, so 0.4 is still player 1.
+	local s = GraphModel.SampleAt(sharp, 0.4)
+	eq(GraphModel.BandAt(sharp, sharp, s, 0.4, false, 0), 1, 'the band under the pointer follows the drawn edge between windows')
+	eq(GraphModel.BandAt(sharp, sharp, s, 0.5, false, 0), 2, 'above the edge is the band stacked on it')
+	local lo, up = GraphModel.EdgesAt(sharp, sharp, GraphModel.SampleAt(sharp, 1), 2, 2)
+	near(up - lo, 0.2, 1e-9, "a band's share is its thickness")
+
+	local absolute = GraphModel.Build(swap, 2, 'absolute', false, 4, 0, 1, 20)
+	eq(GraphModel.BandAt(absolute, absolute, 1, 0.9, false, 0), nil, 'above an absolute stack is no band')
+	local lines = GraphModel.Build(swap, 2, 'overlay', false, 4, 0, 1, 10)
+	eq(GraphModel.BandAt(lines, lines, 1, 0.75, true, 0.1), 2, 'overlay picks the nearest line')
+	eq(GraphModel.BandAt(lines, lines, 1, 0.5, true, 0.1), nil, 'overlay picks no line out of reach')
+
+	-- The live point sits half a gap past the last full window.
+	local three = {
+		{ data = { 1, 1, 1 }, rawData = { 1, 1, 1 } },
+		{ data = { 1, 1, 9 }, rawData = { 1, 1, 9 } },
+	}
+	local body = GraphModel.Build({ three[1], { data = { 1, 1, 1 }, rawData = { 1, 1, 1 } } }, 3, 'normalized', false, 4, 0, 1, nil, 0.5)
+	local tail = GraphModel.Build(three, 3, 'normalized', false, 4, 0, GraphModel.TailStart(3, 0), nil, 0.5)
+	eq(GraphModel.SampleAt(tail, 1.25), 2.5, 'the last gap is shortened to its elapsed share')
+	eq(GraphModel.SampleAt(tail, 1.5), 3, 'now is the last sample')
+	near(select(2, GraphModel.EdgesAt(body, tail, 3, 1, 1)), 0.1, 1e-9, 'the live end replaces the samples it rebuilt')
+	near(select(2, GraphModel.EdgesAt(body, tail, 1, 1, 1)), 0.5, 1e-9, 'the body holds the samples before the live end')
+	lo, up = GraphModel.EdgesAt(body, tail, 3, 1, 2)
+	near(up - lo, 1, 1e-9, 'a group of bands spans from its first bottom to its last top')
+end
+
+section('live window')
+do
+	local keys = StatsEngine.STAT_KEYS
+	local teamIDs = { 1, 2, 3 }
+	-- Every window totals 100 in every stat, so one more window leaves the smoothing prior and
+	-- the time weighting scale as they are.
+	local function value(teamID, w)
+		local wobble = 3 * (w % 2)
+		return ({ 10 + w, 20 + wobble, 70 - w - wobble })[teamID]
+	end
+	local function windows(count)
+		local all = {}
+		for _, teamID in ipairs(teamIDs) do
+			all[teamID] = {}
+			for w = 1, count do
+				local delta = {}
+				for _, key in ipairs(keys) do
+					delta[key] = value(teamID, w)
+				end
+				all[teamID][w] = delta
+			end
+		end
+		return all
+	end
+	local function perTeam()
+		local out = {}
+		for _, teamID in ipairs(teamIDs) do
+			out[teamID] = {}
+		end
+		return out
+	end
+
+	local W = 4
+	local shares0, _, pwShares, pwRaw, pwDeflated = StatsEngine.ComputeWeightedStats(windows(W), 'laplace')
+	local fullShares, fullDeflated, fullPwShares, _, fullPwDeflated = StatsEngine.ComputeWeightedStats(windows(W + 1), 'laplace')
+	local frozen = Live.Freeze(pwRaw, pwShares, teamIDs, keys, W)
+	local upcoming = perTeam()
+	for _, teamID in ipairs(teamIDs) do
+		for _, key in ipairs(keys) do
+			upcoming[teamID][key] = value(teamID, W + 1)
+		end
+	end
+
+	local shares, deflated = perTeam(), perTeam()
+	Live.Totals(frozen, upcoming, 1, shares, deflated)
+	local sameShares, sameDeflated = true, true
+	for _, teamID in ipairs(teamIDs) do
+		sameShares = sameShares and math.abs(shares[teamID].metalProduced - fullShares[teamID].metalProduced) < 1e-12
+		sameDeflated = sameDeflated and math.abs(deflated[teamID].metalProduced - fullDeflated[teamID].metalProduced) < 1e-9
+	end
+	check(sameShares, 'a finished window counts as one more window: shares')
+	check(sameDeflated, 'a finished window counts as one more window: time weighted totals')
+	Live.Totals(frozen, upcoming, 0, shares, deflated)
+	near(shares[2].damageDealt, shares0[2].damageDealt, 1e-12, 'a window just begun adds nothing yet')
+
+	Live.Point(frozen, upcoming, W + 1, pwRaw, pwShares, pwDeflated)
+	near(pwShares[2].energyUsed[W + 1], fullPwShares[2].energyUsed[W + 1], 1e-12, 'the live point has the share a finished window would')
+	near(pwDeflated[2].energyUsed[W + 1], fullPwDeflated[2].energyUsed[W + 1], 1e-9, 'and its time weighted value')
+
+	local snapshots = { { frame = 0, metalProduced = 0 }, { frame = 450, metalProduced = 90 }, { frame = 900, metalProduced = 100 } }
+	near(Live.CumulativeAt(snapshots, 675, { 'metalProduced' }, {}).metalProduced, 95, 1e-12, 'between snapshots, the running total is interpolated')
+	near(Live.CumulativeAt(snapshots, -30, { 'metalProduced' }, {}).metalProduced, 0, 1e-12, 'before the first snapshot, it is the first')
 end
 
 if failures > 0 then

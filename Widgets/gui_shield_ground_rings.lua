@@ -24,6 +24,7 @@ local GetUnitPosition    = Spring.GetUnitPosition
 local Pos2BuildPos       = Spring.Pos2BuildPos
 local TraceScreenRay     = Spring.TraceScreenRay
 local UnitDefs           = UnitDefs
+local CMD_INSERT         = CMD.INSERT
 
 local GL_KEEP            = 0x1E00
 local GL_REPLACE         = GL.REPLACE
@@ -259,12 +260,6 @@ local function UpdateShieldData()
   shields = {}
   nShields = 0
 
-  -- Selected units join the candidate set, so a selected known builder is checked once
-  local selectedUnitIds = Spring.GetSelectedUnits()
-  for i = 1, #selectedUnitIds do
-    shieldBuilders[selectedUnitIds[i]] = true
-  end
-
   for shieldBuilderCheckUnitId in pairs(shieldBuilders) do
     local cmds = GetUnitCommands(shieldBuilderCheckUnitId, 1000)
     local isShieldBuilder = false
@@ -336,6 +331,15 @@ local function UpdateShieldData()
   updateShieldsMs = math.max(100, 100 + nShields * 2)
   updateActiveMs = math.max(60, nShields / 10)
 
+end
+
+-- Fires before the order enters the queue, so the next UpdateShieldData reads it.
+-- Space-queued orders arrive wrapped in CMD.INSERT, with the build command in params[2].
+function widget:UnitCommand(unitID, _, _, cmdID, cmdParams)
+  local buildCmdID = cmdID == CMD_INSERT and cmdParams[2] or cmdID
+  if defIdRadius[-buildCmdID] then
+    shieldBuilders[unitID] = true
+  end
 end
 
 local function UpdateIsActive()
