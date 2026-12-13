@@ -13,7 +13,7 @@ local Hints = include('Widgets/eco_cons/include/hints.lua')
 
 -- The units the hints look at, read through a fake engine.
 local function newWorld()
-  local world = {frame = 100, health = {}, building = {}, positions = {}, defIDs = {}, commands = {}}
+  local world = {frame = 100, health = {}, building = {}, positions = {}, defIDs = {}, commands = {}, built = {}}
   world.engine = {
     GetGameFrame = function() return world.frame end,
     GetUnitHealth = function(unitId)
@@ -28,7 +28,9 @@ local function newWorld()
       return position[1], position[2], position[3]
     end,
     GetUnitDefID = function(unitId) return world.defIDs[unitId] end,
-    GetUnitCommands = function(unitId) return world.commands[unitId] or {} end
+    GetUnitCommands = function(unitId) return world.commands[unitId] or {} end,
+    -- as the engine: 0 where something stands, 2 (open) elsewhere
+    TestBuildOrder = function(_, x, _, z) return world.built[x .. ',' .. z] and 0 or 2 end
   }
   return world
 end
@@ -155,7 +157,7 @@ test('a hint loses dead builders and goes with the last of them', function()
   assertEqual(hintOf(hints, 'energy'), nil, 'no builder left, no hint')
 end)
 
-test('a place hint lasts until its builder holds the build order or 600 frames pass', function()
+test('a place round lasts until every spot is built on or queued, or 600 frames pass', function()
   local hints, world = newHints()
   world.frame = 100
   hints:place('energy', 110, 7, 'corfus', SPOTS)
@@ -175,7 +177,25 @@ test('a place hint lasts until its builder holds the build order or 600 frames p
   hints:place('energy', 110, 7, 'corfus', SPOTS)
   world.commands[110] = {{id = -7, params = {1048, 0, 1000, 1}, tag = 1}}
   hints:refresh(NEED)
-  assertEqual(hintOf(hints, 'energy'), nil, 'the builder holding the order satisfies it')
+  energy = hintOf(hints, 'energy')
+  assertEqual(#energy.spots, 1, 'a queued spot drops')
+  assertEqual(energy.x .. ',' .. energy.z, '1144,1000', 'the hint moves to the spot still to place')
+  world.commands[110][2] = {id = -7, params = {1144, 0, 1000, 1}, tag = 2}
+  hints:refresh(NEED)
+  assertEqual(hintOf(hints, 'energy'), nil, 'every spot queued: the round is done')
+end)
+
+test('a held place round still ends once its spots are built on', function()
+  local hints, world = newHints()
+  hints:place('energy', 110, 7, 'corfus', SPOTS)
+  hints:refresh(NEED)
+  hints:hold(hintOf(hints, 'energy'))
+  world.built['1048,1000'] = true
+  hints:refresh(NEED)
+  assertEqual(#hintOf(hints, 'energy').spots, 1, 'a built spot drops, held or not')
+  world.built['1144,1000'] = true
+  hints:refresh(NEED)
+  assertEqual(hintOf(hints, 'energy'), nil, 'the last one ends the round though the player is on it')
 end)
 
 test('per-builder orders and queue removals are no-ops', function()
@@ -362,6 +382,7 @@ end)
 local function placeHint()
   initialize({110}, {[110] = 1})
   state.selectedUnits = {}
+  state.openSpots = {['1048,1000'] = true, ['1144,1000'] = true}
   local hints = api.hints()
   hints:place('energy', 110, 7, 'corfus', {{x = 1048, y = 0, z = 1000, facing = 1}, {x = 1144, y = 0, z = 1000, facing = 1}})
   hints:refresh(NEED)
@@ -399,17 +420,18 @@ test('a place hint the selection cannot build moves camera and selection without
   end)
 end)
 
-test('a place hint the player is on keeps its spots while the builder takes the orders', function()
+test('a place hint the player is on outlines the spots still to place until the last is taken', function()
   inHintMode(function()
     local hints = placeHint()
     widget:KeyPress(KEY_W, CTRL, false)
     state.commands[110] = {{id = -7, params = {1048, 0, 1000, 1}, tag = 1}}
     hints:refresh(NEED)
     assertEqual(#hints:list(), 1, 'the first spot queued, the hint stays')
-    assertEqual(#hints:list()[1].spots, 2, 'with every spot outlined')
-    widget:KeyPress(KEY_E, CTRL, false)
+    assertEqual(#hints:list()[1].spots, 1, 'outlining the spot still to place')
+    state.openSpots['1144,1000'] = nil
     hints:refresh(NEED)
-    assertEqual(#hints:list(), 0, 'after Ctrl+E it goes')
+    assertEqual(#hints:list(), 0, 'built on the last spot, the hint is gone while the player is still on it')
+    widget:KeyPress(KEY_E, CTRL, false)
     resetScenario()
   end)
 end)

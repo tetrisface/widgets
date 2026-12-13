@@ -13,6 +13,8 @@ local Hints = {}
 Hints.__index = Hints
 
 local PLACE_HINT_FRAMES = 600 -- two placement cooldowns: a round still needed is offered again within this
+local SPOT_REACH = 8          -- elmos: a queued build this close to a spot is on it (build positions snap to 8)
+local BUILD_SPOT_BLOCKED = 0  -- Spring.TestBuildOrder: a building stands there
 
 -- engine: Spring. context: {unitDefs}.
 function Hints.new(engine, context)
@@ -181,9 +183,8 @@ function Hints:keepLiveBuilders(hint)
 end
 
 -- Whether the hint still asks for something: an assist until its target is finished or a builder
--- works on it; a place round until its builder holds the build order, or for PLACE_HINT_FRAMES
--- after it was last offered. While the player is on a place round it stays, its spots outlined,
--- however many of them are queued already.
+-- works on it; a place round until every spot is built on or queued, or for PLACE_HINT_FRAMES after
+-- it was last offered unless the player is on it.
 function Hints:isOpen(hint, frame)
   if not self:keepLiveBuilders(hint) then
     return false
@@ -201,15 +202,54 @@ function Hints:isOpen(hint, frame)
     end
     return true
   end
-  if hint.held then
+  if not self:keepOpenSpots(hint) then
+    return false
+  end
+  return hint.held or frame - hint.offeredFrame <= PLACE_HINT_FRAMES
+end
+
+-- Taken: a building stands on the spot, or the round's builder has the build queued there.
+function Hints:isSpotTaken(hint, spot, queue)
+  if self.engine.TestBuildOrder(hint.unitDefID, spot.x, spot.y, spot.z, spot.facing) == BUILD_SPOT_BLOCKED then
     return true
   end
-  for _, command in ipairs(engine.GetUnitCommands(hint.builderIds[1], 20) or {}) do
-    if command.id == -hint.unitDefID then
-      return false
+  for _, command in ipairs(queue) do
+    if
+      command.id == -hint.unitDefID and math.abs(command.params[1] - spot.x) < SPOT_REACH and
+        math.abs(command.params[3] - spot.z) < SPOT_REACH
+     then
+      return true
     end
   end
-  return frame - hint.offeredFrame <= PLACE_HINT_FRAMES
+  return false
+end
+
+-- Drops the place round's taken spots, moving the hint to the first one left; false once none is.
+function Hints:keepOpenSpots(hint)
+  local queue = self.engine.GetUnitCommands(hint.builderIds[1], 20) or {}
+  local open
+  for i, spot in ipairs(hint.spots) do
+    if self:isSpotTaken(hint, spot, queue) then
+      if not open then
+        open = {}
+        for j = 1, i - 1 do
+          open[j] = hint.spots[j]
+        end
+      end
+    elseif open then
+      open[#open + 1] = spot
+    end
+  end
+  if not open then
+    return true
+  end
+  if #open == 0 then
+    return false
+  end
+  local first = open[1]
+  hint.spots, hint.x, hint.y, hint.z, hint.facing = open, first.x, first.y, first.z, first.facing
+  self:changed()
+  return true
 end
 
 -- Drops what is satisfied or stale and orders the rest by need. need: eco type -> 0..1.

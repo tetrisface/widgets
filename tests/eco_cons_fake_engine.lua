@@ -380,6 +380,7 @@ local function resetScenario()
   state.commands, state.health, state.positions = {}, {}, {}
   state.buildTargets, state.unitsInCylinder, state.teamUnitsByDefs = nil, nil, {}
   state.features, state.featureResources, state.featureHealth = nil, {}, nil
+  state.openSpots = nil
   UnitDefs[20] = nil
 end
 
