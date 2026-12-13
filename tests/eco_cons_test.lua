@@ -1,298 +1,11 @@
 -- Run with: lua tests/eco_cons_test.lua
--- luacheck: globals ECO_CONS_TEST IsInBuildRange _G assert dofile error pcall print type
+-- luacheck: globals ECO_CONS_TEST _G assert dofile error pcall print type
 
-local function assertEqual(actual, expected, message)
-  if actual ~= expected then
-    error(string.format('%s: expected %s, got %s', message or 'assertEqual', tostring(expected), tostring(actual)))
-  end
-end
-
-local function assertNear(actual, expected, epsilon, message)
-  if math.abs(actual - expected) > epsilon then
-    error(string.format('%s: expected %.6f, got %.6f', message or 'assertNear', expected, actual))
-  end
-end
-
-local function assertTrue(value, message)
-  assertEqual(value, true, message)
-end
-
-local function assertFalse(value, message)
-  assertEqual(value, false, message)
-end
-
-local function newSetList()
-  local setList = {hash = {}, list = {}, count = 0}
-
-  function setList:Add(key)
-    if self.hash[key] ~= nil then return end
-    self.count = self.count + 1
-    self.hash[key] = self.count
-    self.list[self.count] = key
-  end
-
-  function setList:Remove(key)
-    local index = self.hash[key]
-    if not index then return end
-    if index ~= self.count then
-      local lastKey = self.list[self.count]
-      self.list[index] = lastKey
-      self.hash[lastKey] = index
-    end
-    self.list[self.count] = nil
-    self.hash[key] = nil
-    self.count = self.count - 1
-  end
-
-  return setList
-end
-
-local function unitDef(overrides)
-  local result = {
-    buildDistance = 100,
-    buildOptions = {},
-    name = 'testunit',
-    xsize = 4,
-    zsize = 4,
-    buildSpeed = 0,
-    buildTime = 1000,
-    canAssist = false,
-    canMove = true,
-    cost = 100,
-    customParams = {},
-    energyCost = 1000,
-    energyMake = 0,
-    energyUpkeep = 0,
-    extractsMetal = 0,
-    isBuilder = false,
-    isBuilding = false,
-    isFactory = false,
-    makesMetal = 0,
-    metalMake = 0,
-    metalCost = 100,
-    onOffable = false,
-    speed = 50,
-    tidalGenerator = 0,
-    translatedHumanName = 'test unit',
-    windGenerator = 0
-  }
-  for key, value in pairs(overrides or {}) do
-    result[key] = value
-  end
-  return result
-end
-
-local state = {
-  commands = {},
-  defIDs = {},
-  echoes = {},
-  featureResources = {},
-  health = {},
-  positions = {},
-  radii = {},
-  resources = {},
-  rulesParams = {},
-  selectedUnits = {},
-  teamResources = {},
-  teamUnits = {},
-  teamUnitsByDefs = {}
-}
-
-local function resetCounters()
-  state.commandCalls = 0
-  state.positionCalls = 0
-  state.radiusCalls = 0
-  state.removeOrderBatches = 0
-  state.rulesMessages = 0
-  state.spotlights = 0
-  state.teamResourceCalls = 0
-  state.teamUnitCalls = 0
-  state.unitResourceCalls = 0
-  state.lastRulesMessage = nil
-end
-
-widget = {}
-WG = {}
-KEYSYMS = {L = 76, T = 84}
-CMD = {
-  FIGHT = 16,
-  GUARD = 25,
-  INSERT = 1,
-  MOVE = 10,
-  OPT_CTRL = 64,
-  OPT_SHIFT = 32,
-  RECLAIM = 90,
-  REMOVE = 2,
-  REPAIR = 40,
-  WAIT = 5
-}
-Game = {maxUnits = 32000, tidal = 10, windMax = 20, windMin = 5}
-UnitDefs = {
-  [1] = unitDef({
-    buildOptions = {4},
-    buildSpeed = 100,
-    canAssist = true,
-    isBuilder = true,
-    metalMake = 1,
-    energyMake = 2,
-    translatedHumanName = 'constructor'
-  }),
-  [2] = unitDef({
-    energyUpkeep = 60,
-    isBuilding = true,
-    makesMetal = 2,
-    onOffable = true,
-    translatedHumanName = 'metal maker'
-  }),
-  [3] = unitDef({energyUpkeep = 20, translatedHumanName = 'radar'}),
-  [4] = unitDef({
-    buildSpeed = 50,
-    energyMake = 20,
-    extractsMetal = 1,
-    isBuilding = true,
-    translatedHumanName = 'eco target'
-  })
-}
-
-IsInBuildRange = function(builderID, targetID)
-  state.lastBuildRangeBuilderID = builderID
-  state.lastBuildRangeTargetID = targetID
-  return not (state.outOfRange and state.outOfRange[targetID])
-end
-
-VFS = {
-  Include = function(path)
-    if path == 'common/SetList.lua' then
-      return {NewSetList = newSetList}
-    end
-    if path:find('^LuaUI/Widgets/eco_cons/') then
-      return dofile((path:gsub('^LuaUI/', '')))
-    end
-    return nil
-  end
-}
-
-widgetHandler = {
-  RemoveWidget = function()
-    state.widgetRemovals = (state.widgetRemovals or 0) + 1
-  end
-}
-
-Spring = {
-  Echo = function(...)
-    state.echoes[#state.echoes + 1] = table.concat({...}, ' ')
-  end,
-  GetFeatureHealth = function(featureID) return state.featureHealth and state.featureHealth[featureID] or 100 end,
-  GetFeatureResources = function(featureID)
-    local resources = state.featureResources[featureID]
-    if not resources then return nil end
-    return resources[1], resources[2], resources[3]
-  end,
-  GetFeatureResurrect = function() return nil end,
-  GetFeaturesInCylinder = function() return state.features or {} end,
-  GetGameFrame = function() return state.gameFrame or 100 end,
-  GetMyTeamID = function() return 1 end,
-  GetSelectedUnits = function() return state.selectedUnits end,
-  GetSpectatingState = function() return state.spectating == true end,
-  GetTeamResources = function(_, resourceType)
-    state.teamResourceCalls = state.teamResourceCalls + 1
-    local values = state.teamResources[resourceType] or {100, 1000, 0, 10, 0, 0, 0, 0}
-    return table.unpack(values)
-  end,
-  GetTeamRulesParam = function(_, name) return state.rulesParams[name] end,
-  -- as the engine: every unit of the team, the buildings the tests list by def included
-  GetTeamUnits = function()
-    state.teamUnitCalls = state.teamUnitCalls + 1
-    local units, isListed = {}, {}
-    for _, list in ipairs({state.teamUnits, state.teamUnitsByDefs}) do
-      for _, unitID in ipairs(list) do
-        if not isListed[unitID] then
-          isListed[unitID] = true
-          units[#units + 1] = unitID
-        end
-      end
-    end
-    return units
-  end,
-  GetTeamUnitDefCount = function(_, unitDefID)
-    local count = 0
-    for _, unitID in ipairs(state.teamUnitsByDefs) do
-      if state.defIDs[unitID] == unitDefID then count = count + 1 end
-    end
-    return count
-  end,
-  GetTeamUnitsByDefs = function(_, unitDefIDs)
-    local wanted = {}
-    for _, unitDefID in ipairs(unitDefIDs) do wanted[unitDefID] = true end
-    local units = {}
-    for _, unitID in ipairs(state.teamUnitsByDefs) do
-      local defID = state.defIDs[unitID]
-      if defID == nil or wanted[defID] then units[#units + 1] = unitID end
-    end
-    return units
-  end,
-  GetGroundHeight = function() return 0 end,
-  GetUnitBuildFacing = function() return 0 end,
-  -- as the engine: 2 for an open spot, 2 plus a feature id when a reclaimable feature is in the way
-  TestBuildOrder = function(_, x, _, z)
-    local spot = x .. ',' .. z
-    if state.featureSpots and state.featureSpots[spot] then return 2, 9000 end
-    return state.openSpots and state.openSpots[spot] and 2 or 0
-  end,
-  GetUnitBasePosition = function(unitID)
-    state.positionCalls = state.positionCalls + 1
-    local position = state.positions[unitID]
-    if not position then return nil end
-    return position[1], position[2] or 0, position[3]
-  end,
-  GetUnitCommands = function(unitID)
-    state.commandCalls = state.commandCalls + 1
-    return state.commands[unitID] or {}
-  end,
-  GetUnitDefID = function(unitID) return state.defIDs[unitID] end,
-  GetUnitHealth = function(unitID)
-    local health = state.health[unitID]
-    if not health then return nil end
-    return health.health, health.maxHealth, nil, nil, health.build
-  end,
-  GetUnitIsBuilding = function(unitID) return state.buildTargets and state.buildTargets[unitID] end,
-  GetUnitBuildeeRadius = function(unitID)
-    state.radiusCalls = state.radiusCalls + 1
-    return state.radii[unitID] or 0
-  end,
-  GetUnitRadius = function(unitID)
-    state.radiusCalls = state.radiusCalls + 1
-    return state.radii[unitID] or 0
-  end,
-  GetUnitResources = function(unitID)
-    state.unitResourceCalls = state.unitResourceCalls + 1
-    local resources = state.resources[unitID] or {0, 0, 0, 0}
-    return table.unpack(resources)
-  end,
-  GetUnitsInCylinder = function() return state.unitsInCylinder or {} end,
-  GiveOrderArrayToUnit = function()
-    state.removeOrderBatches = state.removeOrderBatches + 1
-  end,
-  GiveOrderArrayToUnitArray = function(unitIDs, orders)
-    state.lastArrayOrders = {unitIDs = unitIDs, orders = orders}
-  end,
-  GiveOrderToUnit = function(unitID, cmdID, params, options)
-    state.lastOrder = {unitID = unitID, cmdID = cmdID, params = params, options = options}
-    if state.orders then state.orders[#state.orders + 1] = state.lastOrder end
-  end,
-  GiveOrderToUnitArray = function(unitIDs, cmdID, params, options)
-    if state.arrayOrders then
-      state.arrayOrders[#state.arrayOrders + 1] = {unitIDs = unitIDs, cmdID = cmdID, params = params, options = options}
-    end
-  end,
-  IsReplay = function() return false end,
-  SendLuaRulesMsg = function(message)
-    state.rulesMessages = state.rulesMessages + 1
-    state.lastRulesMessage = message
-  end
-}
-
-table.tostring = function(value) return tostring(value) end
+local fake = dofile('tests/eco_cons_fake_engine.lua')
+local state, unitDef, initialize, resetCounters = fake.state, fake.unitDef, fake.initialize, fake.resetCounters
+local runFrame, resetScenario, scenario = fake.runFrame, fake.resetScenario, fake.scenario
+local assertEqual, assertNear, assertTrue, assertFalse = fake.assertEqual, fake.assertNear, fake.assertTrue, fake.assertFalse
+local test = fake.test
 
 ECO_CONS_TEST = true
 local api = assert(dofile('Widgets/eco_cons/eco_cons.lua'))
@@ -306,21 +19,6 @@ local Economy = dofile(INCLUDE .. 'economy.lua')
 local Placement = dofile(INCLUDE .. 'placement.lua')
 local Queues = dofile(INCLUDE .. 'queues.lua')
 
-local function initialize(teamUnits, defIDs)
-  state.teamUnits = teamUnits or {}
-  state.defIDs = defIDs or {}
-  state.rulesParams = {}
-  state.spectating = false
-  resetCounters()
-  widget:Initialize()
-  resetCounters()
-end
-
-local tests = {}
-
-local function test(name, callback)
-  tests[#tests + 1] = {name = name, callback = callback}
-end
 
 test('builder roster survives swap-removal, duplicates, rescans and removal mid-pass', function()
   initialize({101, 102, 103}, {[101] = 1, [102] = 1, [103] = 1, [104] = 1})
@@ -353,6 +51,22 @@ test('builder roster survives swap-removal, duplicates, rescans and removal mid-
   end)
   assertEqual(visited, '101,103', 'the builder swapped into its slot waits for the next pass; none is visited twice or nil')
   assertEqual(visit(), '104,103', 'and is there next pass')
+end)
+
+test('a builder still under construction joins the roster only once it is finished', function()
+  state.health = {[102] = {health = 10, maxHealth = 100, build = 0.3}}
+  initialize({101, 102}, {[101] = 1, [102] = 1})
+  local roster = api.roster()
+  assertTrue(roster:get(101) ~= nil, 'a finished builder is in')
+  assertEqual(roster:get(102), nil, 'a frame is not, at initialize')
+  api.rescanBuilders()
+  assertEqual(roster:get(102), nil, 'nor after a rescan')
+  widget:UnitGiven(102, 1, 1, 2)
+  assertEqual(roster:get(102), nil, 'nor when given to the team unfinished')
+  state.health[102] = {health = 100, maxHealth = 100, build = 1}
+  widget:UnitFinished(102, 1, 1)
+  assertTrue(roster:get(102) ~= nil, 'it joins when finished')
+  state.health = {}
 end)
 
 test('small rosters never produce a zero game-frame modulo', function()
@@ -1260,47 +974,8 @@ test('batch snapshots fetch builder commands, positions, and radii once', functi
   assertEqual(state.radiusCalls, 2, 'one radius fetch per candidate')
 end)
 
--- Per-builder scenarios, driven through widget:GameFrame: frame 60 samples the resources, runs the
--- placement round and the builder pass, and hands out batch orders (60 is a multiple of 30 and 4).
--- {current, storage, pull, income, expense, share, sent, received}
-local COMFORTABLE_METAL = {500, 1000, 0, 50, 0, 0, 0, 0}
-local COMFORTABLE_ENERGY = {900, 1000, 0, 500, 0, 0, 0, 0}
-
-local function runFrame(frame)
-  local decisions = {}
-  WG.eco_cons.setDecisionSink(function(kind, builderID, targetID)
-    decisions[#decisions + 1] = {kind = kind, builderID = builderID, targetID = targetID}
-  end)
-  state.orders, state.arrayOrders = {}, {}
-  widget:GameFrame(frame)
-  local orders, arrayOrders = state.orders, state.arrayOrders
-  state.orders, state.arrayOrders = nil, nil
-  WG.eco_cons.setDecisionSink(nil)
-  return orders, arrayOrders, function(kind)
-    local matching = {}
-    for _, decision in ipairs(decisions) do
-      if decision.kind == kind then matching[#matching + 1] = decision end
-    end
-    return matching
-  end
-end
-
-local function resetScenario()
-  state.teamResources.metal, state.teamResources.energy = nil, nil
-  state.commands, state.health, state.positions = {}, {}, {}
-  state.buildTargets, state.unitsInCylinder, state.teamUnitsByDefs = nil, nil, {}
-  state.features, state.featureResources, state.featureHealth = nil, {}, nil
-end
-
 test('a need with an unfinished building of its type sends the free builders in range to it', function()
-  UnitDefs[20] = unitDef({name = 'armsolar', energyMake = 20, canMove = false, isBuilding = true})
-  initialize({101, 102}, {[101] = 1, [102] = 1, [501] = 20})
-  state.teamUnitsByDefs = {501}
-  state.health = {[501] = {health = 50, maxHealth = 100, build = 0.5}}
-  state.positions = {[101] = {0, 0, 0}, [102] = {10, 0, 0}, [501] = {50, 0, 0}}
-  state.selectedUnits = {}
-  state.teamResources.metal = COMFORTABLE_METAL
-  state.teamResources.energy = {5, 1000, 50, 10, 50, 0, 0, 0}
+  scenario.assist()
 
   local orders, arrayOrders, decisionsOf = runFrame(60)
   assertEqual(#arrayOrders, 1, 'one batch order')
@@ -1312,14 +987,10 @@ test('a need with an unfinished building of its type sends the free builders in 
   assertEqual(#orders, 0, 'the assigned builders get nothing else this pass')
 
   resetScenario()
-  UnitDefs[20] = nil
 end)
 
 test('a builder waiting while a resource overflows is woken', function()
-  initialize({101}, {[101] = 1})
-  state.commands[101] = {{id = CMD.WAIT, params = {}, tag = 7}}
-  state.teamResources.metal = COMFORTABLE_METAL
-  state.teamResources.energy = {1000, 1000, 0, 100, 10, 0, 0, 0}
+  scenario.waiting()
 
   local orders, _, decisionsOf = runFrame(60)
   assertEqual(#orders, 1, 'one order')
@@ -1331,13 +1002,7 @@ test('a builder waiting while a resource overflows is woken', function()
 end)
 
 test('an idle builder reclaims the weakest wreck that gives what is short', function()
-  initialize({101}, {[101] = 1})
-  state.positions = {[101] = {0, 0, 0}}
-  state.features = {9001, 9002, 9003}
-  state.featureResources = {[9001] = {50, 0, 0}, [9002] = {20, 0, 10}, [9003] = {20, 0, 10}}
-  state.featureHealth = {[9002] = 300, [9003] = 50}
-  state.teamResources.metal = {5, 1000, 50, 10, 50, 0, 0, 0}
-  state.teamResources.energy = {500, 1000, 0, 100, 50, 0, 0, 0}
+  scenario.wreck()
 
   local orders, _, decisionsOf = runFrame(60)
   assertTrue(#orders > 0, 'a reclaim is ordered')
@@ -1351,14 +1016,7 @@ test('an idle builder reclaims the weakest wreck that gives what is short', func
 end)
 
 test('a builder finishes the further-along frame of the same building next to its own', function()
-  initialize({101}, {[101] = 1, [401] = 4, [402] = 4})
-  state.positions = {[101] = {0, 0, 0}}
-  state.buildTargets = {[101] = 401}
-  state.commands[101] = {{id = CMD.REPAIR, params = {401}, tag = 1}}
-  state.unitsInCylinder = {401, 402}
-  state.health = {[401] = {health = 30, maxHealth = 100, build = 0.3}, [402] = {health = 60, maxHealth = 100, build = 0.6}}
-  state.teamResources.metal = COMFORTABLE_METAL
-  state.teamResources.energy = COMFORTABLE_ENERGY
+  scenario.neighbour()
 
   local orders, _, decisionsOf = runFrame(60)
   assertEqual(#orders, 1, 'one order')
@@ -1372,13 +1030,7 @@ test('a builder finishes the further-along frame of the same building next to it
 end)
 
 test('a builder leaves a frame that others are about to finish for its own next build', function()
-  initialize({101, 102}, {[101] = 1, [102] = 1, [401] = 4})
-  state.positions = {[101] = {0, 0, 0}, [102] = {10, 0, 0}}
-  state.buildTargets = {[101] = 401, [102] = 401}
-  state.commands[101] = {{id = -4, params = {50, 0, 50, 0}, tag = 11}, {id = -4, params = {150, 0, 50, 0}, tag = 12}}
-  state.health = {[401] = {health = 90, maxHealth = 100, build = 0.9}}
-  state.teamResources.metal = COMFORTABLE_METAL
-  state.teamResources.energy = COMFORTABLE_ENERGY
+  scenario.skipAhead()
 
   local orders, _, decisionsOf = runFrame(60)
   assertEqual(#orders, 1, 'one order')
@@ -1412,10 +1064,4 @@ test('widget loads when BAR omits the _G binding', function()
   assertTrue(type(exports) == 'table', 'test exports remain available without _G')
 end)
 
-print('Running eco_cons tests...')
-for i = 1, #tests do
-  local current = tests[i]
-  current.callback()
-  print('  [PASS] ' .. current.name)
-end
-print(string.format('Passed %d eco_cons tests.', #tests))
+fake.run('eco_cons')

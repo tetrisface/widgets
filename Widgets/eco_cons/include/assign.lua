@@ -1,13 +1,8 @@
--- luacheck: globals dofile
 -- Batch assignment: which free builders assist which unfinished building, for each need in turn.
 -- Pure: the caller reads the builders and the candidates from the engine and gives the orders.
 
 local function sibling(name)
-  local path = 'LuaUI/Widgets/eco_cons/include/' .. name .. '.lua'
-  if VFS and VFS.Include then
-    return VFS.Include(path)
-  end
-  return dofile((path:gsub('^LuaUI/', '')))
+  return include('Widgets/eco_cons/include/' .. name .. '.lua')
 end
 
 local Defs = sibling('defs')

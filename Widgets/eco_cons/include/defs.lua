@@ -1,13 +1,8 @@
--- luacheck: globals dofile
 -- Static unit-def knowledge, built once from UnitDefs: each def's eco type and scores, the building
 -- families placement extends, and which version of a family each mobile builder places.
 
 local function sibling(name)
-  local path = 'LuaUI/Widgets/eco_cons/include/' .. name .. '.lua'
-  if VFS and VFS.Include then
-    return VFS.Include(path)
-  end
-  return dofile((path:gsub('^LuaUI/', '')))
+  return include('Widgets/eco_cons/include/' .. name .. '.lua')
 end
 
 local Numbers = sibling('numbers')

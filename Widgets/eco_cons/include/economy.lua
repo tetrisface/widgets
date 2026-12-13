@@ -1,14 +1,9 @@
--- luacheck: globals dofile
 -- The team's economy as eco cons judges it: one sample every RESOURCE_SAMPLE_INTERVAL frames gives
 -- levels, trends, stalls and leaks, and how much each eco type is needed; and the arithmetic of
 -- whether finishing a target stalls a resource. Pure: the caller reads the engine and passes numbers.
 
 local function sibling(name)
-  local path = 'LuaUI/Widgets/eco_cons/include/' .. name .. '.lua'
-  if VFS and VFS.Include then
-    return VFS.Include(path)
-  end
-  return dofile((path:gsub('^LuaUI/', '')))
+  return include('Widgets/eco_cons/include/' .. name .. '.lua')
 end
 
 local Numbers = sibling('numbers')

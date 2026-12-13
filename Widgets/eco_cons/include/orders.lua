@@ -20,8 +20,9 @@ local POLICY = {
   place = {throttle = true, highlight = {0, 0.5, 1, 1}}
 }
 
--- engine: GiveOrderToUnit and GiveOrderToUnitArray (Spring). effects: dropQueue(builderId),
--- throttle(builderId), highlight(builderId, colour) and report(decision, builderId, targetId).
+-- engine: GiveOrderToUnit, GiveOrderToUnitArray and GiveOrderArrayToUnit (Spring). effects:
+-- dropQueue(builderId), throttle(builderId), highlight(builderId, colour), retarget(builderId,
+-- targetId) and report(decision, builderId, targetId).
 function Orders.new(engine, effects)
   return setmetatable({engine = engine, effects = effects}, Orders)
 end
@@ -51,14 +52,25 @@ function Orders:remove(kind, builderId, tag, targetId)
   self.effects.report(kind, builderId, targetId)
 end
 
--- The builders assist the target for the eco type's need.
-function Orders:assign(ecoType, builderIds, targetId)
-  self.engine.GiveOrderToUnitArray(builderIds, CMD.INSERT, {0, CMD.REPAIR, CMD.OPT_CTRL, targetId}, ALT)
-  local decision = 'assign_' .. ecoType
-  for _, builderId in ipairs(builderIds) do
-    self:committed('assign', builderId)
-    self.effects.report(decision, builderId, targetId)
+-- Each entry's builders assist its target for its eco type's need (Assign.plan's entries).
+function Orders:assignPlan(plan)
+  local effects = self.effects
+  for _, entry in ipairs(plan) do
+    for _, builderId in ipairs(entry.builderIds) do
+      effects.retarget(builderId, entry.targetId)
+    end
+    self.engine.GiveOrderToUnitArray(entry.builderIds, CMD.INSERT, {0, CMD.REPAIR, CMD.OPT_CTRL, entry.targetId}, ALT)
+    local decision = 'assign_' .. entry.ecoType
+    for _, builderId in ipairs(entry.builderIds) do
+      self:committed('assign', builderId)
+      effects.report(decision, builderId, entry.targetId)
+    end
   end
+end
+
+-- REMOVEs of stale commands, {CMD.REMOVE, {tag}, options} each, from Queues:clean.
+function Orders:removeStale(builderId, removals)
+  self.engine.GiveOrderArrayToUnit(builderId, removals)
 end
 
 -- One build order per spot {x, y, z, facing}, queued in order ahead of the builder's own queue.

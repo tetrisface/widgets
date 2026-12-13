@@ -1,13 +1,9 @@
--- luacheck: globals dofile pcall setmetatable tostring
+-- luacheck: globals pcall setmetatable tostring
 -- Placement: when a need has nothing to assist, extend the player's own cluster of that type with
 -- more buildings, directly adjacent to existing ones, in the builder's own version.
 
 local function sibling(name)
-  local path = 'LuaUI/Widgets/eco_cons/include/' .. name .. '.lua'
-  if VFS and VFS.Include then
-    return VFS.Include(path)
-  end
-  return dofile((path:gsub('^LuaUI/', '')))
+  return include('Widgets/eco_cons/include/' .. name .. '.lua')
 end
 
 local Defs = sibling('defs')

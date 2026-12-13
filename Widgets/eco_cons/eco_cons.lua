@@ -23,17 +23,22 @@ end
 -- hands out batch orders. What is decided lives in include/: defs (unit-def knowledge), economy
 -- (needs), pass (who builds what, stall forecast), queues (cleaned command queues), orders (giving
 -- them), dispatch (one builder's turn), assign (batch assignment) and placement.
-local INCLUDE = 'LuaUI/Widgets/eco_cons/include/'
-local Assign = VFS.Include(INCLUDE .. 'assign.lua')
-local Defs = VFS.Include(INCLUDE .. 'defs.lua')
-local Dispatch = VFS.Include(INCLUDE .. 'dispatch.lua')
-local Economy = VFS.Include(INCLUDE .. 'economy.lua')
-local Numbers = VFS.Include(INCLUDE .. 'numbers.lua')
-local Orders = VFS.Include(INCLUDE .. 'orders.lua')
-local Pass = VFS.Include(INCLUDE .. 'pass.lua')
-local Placement = VFS.Include(INCLUDE .. 'placement.lua')
-local Queues = VFS.Include(INCLUDE .. 'queues.lua')
-local Roster = VFS.Include(INCLUDE .. 'roster.lua')
+-- include() hands the module this widget's environment; BAR's sandbox runs a VFS.Include without
+-- one in an empty environment.
+local INCLUDE = 'Widgets/eco_cons/include/'
+local Assign = include(INCLUDE .. 'assign.lua')
+local Defs = include(INCLUDE .. 'defs.lua')
+local Dispatch = include(INCLUDE .. 'dispatch.lua')
+local Economy = include(INCLUDE .. 'economy.lua')
+local Hints = include(INCLUDE .. 'hints.lua')
+local Panel = include(INCLUDE .. 'hint_panel.lua')
+local Navigator = include(INCLUDE .. 'navigator.lua')
+local Numbers = include(INCLUDE .. 'numbers.lua')
+local Orders = include(INCLUDE .. 'orders.lua')
+local Pass = include(INCLUDE .. 'pass.lua')
+local Placement = include(INCLUDE .. 'placement.lua')
+local Queues = include(INCLUDE .. 'queues.lua')
+local Roster = include(INCLUDE .. 'roster.lua')
 local NewSetList = VFS.Include('common/SetList.lua').NewSetList
 VFS.Include('LuaUI/Widgets/helpers.lua')
 
@@ -62,7 +67,14 @@ local gameFrameModulo = 1
 local buildersJitterModulo = 1
 
 local myTeamId = Spring.GetMyTeamID()
-local defs, roster, queues, orders, dispatch, placement, passContext
+local defs, roster, queues, dispatch, placement, passContext
+-- orders: what decisions go through, controlOrders or, in hint mode, hints
+local orders, controlOrders, hints
+local navigator -- takes the player to hints and back
+local keyGo, keyBack -- Ctrl+W and Ctrl+E, taken only while there is something to go to or come back from
+-- the hint buttons, laid out again only when the hints or the view change
+local panel = {buttons = {}, version = -1, isDirty = true, fontSize = 0, seconds = 0}
+local forcedHintMode = false -- the developer toggle, for trying hint mode where orders are allowed
 local eco = Economy.initial() -- the last resource sample, judged
 local pass                    -- the last builder pass
 local trendWindow
@@ -126,10 +138,18 @@ local function throttle(builderId)
   end
 end
 
+-- A builder still under construction can take no order yet; UnitFinished adds it once it is done.
+local function addBuilder(unitId, unitDefId)
+  local _, _, _, _, build = GetUnitHealth(unitId)
+  if build and build < 1 then
+    return
+  end
+  roster:add(unitId, unitDefId, UnitDefs[unitDefId])
+end
+
 local function rescanBuilders()
   for _, unitId in ipairs(GetTeamUnits(myTeamId)) do
-    local unitDefId = GetUnitDefID(unitId)
-    roster:add(unitId, unitDefId, UnitDefs[unitDefId])
+    addBuilder(unitId, GetUnitDefID(unitId))
   end
 end
 
@@ -231,27 +251,29 @@ local function builderSnapshots(frame)
   return snapshots
 end
 
+local NO_PLAN = {}
+
+local function logPlan(plan, frame)
+  for _, order in ipairs(plan) do
+    log(
+      string.format(
+        '%s batch %.2f builders %s/%s %s target %s',
+        order.ecoType, order.share, #order.builderIds, order.total, table.tostring(order.builderIds), order.targetId
+      ),
+      UnitDefs[GetUnitDefID(order.targetId)].translatedHumanName,
+      frame
+    )
+  end
+end
+
+-- Always hands over a plan, an empty one when nothing needs assisting, so stale hints go.
 local function batchOrder(frame)
   local rankedNeeds = Assign.rankNeeds(eco.need, assistCandidates)
-  if #rankedNeeds == 0 then
-    return
+  local plan = #rankedNeeds > 0 and Assign.plan(rankedNeeds, builderSnapshots(frame)) or NO_PLAN
+  if isUnitLogActive then
+    logPlan(plan, frame)
   end
-  for _, order in ipairs(Assign.plan(rankedNeeds, builderSnapshots(frame))) do
-    if isUnitLogActive then
-      log(
-        string.format(
-          '%s batch %.2f builders %s/%s %s target %s',
-          order.ecoType, order.share, #order.builderIds, order.total, table.tostring(order.builderIds), order.targetId
-        ),
-        UnitDefs[GetUnitDefID(order.targetId)].translatedHumanName,
-        frame
-      )
-    end
-    for _, builderId in ipairs(order.builderIds) do
-      roster:get(builderId).targetId = order.targetId
-    end
-    orders:assign(order.ecoType, order.builderIds, order.targetId)
-  end
+  orders:assignPlan(plan)
 end
 
 -- ============================================================
@@ -290,11 +312,21 @@ local function beginPass()
   return pass
 end
 
+-- BAR replaces every GiveOrder* of a user widget that may not control units with one that raises.
+local function isHintMode()
+  return forcedHintMode or widget.canControlUnits == false
+end
+
 local function runPass(frame)
   beginPass()
   refreshSelectedUnits()
   if frame % BATCH_ORDER_INTERVAL == 0 then
     batchOrder(frame)
+  end
+  if isHintMode() then
+    hints:refresh(eco.need)
+    queues:endPass()
+    return
   end
   local halfTurnSeconds = ((gameFrameModulo * buildersJitterModulo) / 30) / 2
   for index, builder in roster:iterate() do
@@ -321,6 +353,46 @@ local function forgetFinishedSkips()
   end
 end
 
+-- Decisions go to the orders, or in hint mode to the hints; placement is built around the one in use.
+local function applyMode()
+  if isHintMode() then
+    orders = hints
+  else
+    orders = controlOrders
+    navigator:back()
+    hints:clear()
+  end
+  placement = Placement.new(Spring, {
+    teamId = myTeamId,
+    unitDefs = UnitDefs,
+    game = Game,
+    defs = defs,
+    roster = roster,
+    orders = orders,
+    report = emitDecision,
+    isSelected = function(unitId) return selectedUnits[unitId] == true end,
+    allowOrder = allowOrder,
+    echo = function(message) Spring.Echo(message) end
+  })
+end
+
+-- The hint stays as it is while the player acts on it. False without a hint, leaving the key to
+-- other binds.
+local function goToHint(hint)
+  if not hint then
+    return false
+  end
+  hints:hold(hint)
+  navigator:go(hint)
+  return true
+end
+
+local function toggleHintMode()
+  forcedHintMode = not forcedHintMode
+  applyMode()
+  Spring.Echo('eco cons hint mode: ' .. (isHintMode() and 'on' or 'off'))
+end
+
 -- ============================================================
 -- Widget callbacks
 -- ============================================================
@@ -344,33 +416,29 @@ function widget:Initialize()
     newSetList = NewSetList,
     isInBuildRange = IsInBuildRange,
     report = emitDecision,
+    giveRemovals = function(builderId, removals) orders:removeStale(builderId, removals) end,
     onLost = function(builderId) roster:remove(builderId) end
   })
-  orders = Orders.new(Spring, {
+  controlOrders = Orders.new(Spring, {
     dropQueue = function(builderId) queues:drop(builderId) end,
     throttle = throttle,
     highlight = highlight,
+    retarget = function(builderId, targetId) roster:get(builderId).targetId = targetId end,
     report = emitDecision
   })
-  placement = Placement.new(Spring, {
-    teamId = myTeamId,
-    unitDefs = UnitDefs,
-    game = Game,
-    defs = defs,
-    roster = roster,
-    orders = orders,
-    report = emitDecision,
-    isSelected = function(unitId) return selectedUnits[unitId] == true end,
-    allowOrder = allowOrder,
-    echo = function(message) Spring.Echo(message) end
-  })
+  hints = Hints.new(Spring, {unitDefs = UnitDefs})
+  navigator = Navigator.new(Spring)
+  keyGo, keyBack = Spring.GetKeyCode('w'), Spring.GetKeyCode('e')
+  panel.language = Spring.GetConfigString('language', 'en')
+  panel.viewSizeX, panel.viewSizeY = Spring.GetViewGeometry()
+  panel.isDirty = true
   dispatch = Dispatch.new(Spring, {
     teamId = myTeamId,
     unitDefs = UnitDefs,
     maxUnits = Game.maxUnits,
     defs = defs,
     queues = queues,
-    orders = orders,
+    orders = controlOrders,
     forwarded = forwardedFromTargetIds,
     isInBuildRange = IsInBuildRange,
     allowOrder = allowOrder,
@@ -379,7 +447,9 @@ function widget:Initialize()
   })
   passContext = {teamId = myTeamId, unitDefs = UnitDefs, roster = roster}
   pass = Pass.new(Spring, passContext, {}, 0)
+  applyMode()
   rescanBuilders()
+  widgetHandler:AddAction('eco_cons_hint_mode', toggleHintMode, nil, 't')
 
   WG['eco_cons'] = {
     getResponsivenessSpeed = function() return responsivenessSpeed end,
@@ -406,7 +476,7 @@ end
 
 function widget:UnitFinished(unitID, unitDefID, unitTeam)
   if unitTeam == myTeamId then
-    roster:add(unitID, unitDefID, UnitDefs[unitDefID])
+    addBuilder(unitID, unitDefID)
   end
 end
 
@@ -466,6 +536,99 @@ function widget:KeyPress(key, mods, _isRepeat)
     Spring.Echo('eco cons responsiveness: ' .. responsivenessSpeed .. 'x')
     return true
   end
+  if not isHintMode() or not mods['ctrl'] or mods['alt'] then
+    return false
+  end
+  if key == keyGo then
+    hints:refresh(eco.need)
+    return goToHint(navigator:nextOf(hints:list()))
+  end
+  if key == keyBack and navigator:isRunning() then
+    navigator:back()
+    hints:releaseAll()
+    return true
+  end
+  return false
+end
+
+function widget:Update(deltaSeconds)
+  panel.seconds = panel.seconds + (deltaSeconds or 0)
+  navigator:update()
+end
+
+local function measureText(text)
+  if panel.font then
+    return panel.font:GetTextWidth(text) * panel.fontSize
+  end
+  return #text * panel.fontSize * 0.5
+end
+
+-- The minimap can be resized or minimized while buttons show; the layout follows it.
+local function panelButtons()
+  local minimapLeft, _, minimapWidth, _, minimapMinimized = Spring.GetMiniMapGeometry()
+  local minimapRight = minimapMinimized and 0 or minimapLeft + minimapWidth
+  if minimapRight ~= panel.minimapRight then
+    panel.minimapRight, panel.isDirty = minimapRight, true
+  end
+  if hints:version() == panel.version and not panel.isDirty then
+    return panel.buttons
+  end
+  if not panel.font then
+    panel.font = (WG.fonts and WG.fonts.getFont(2)) or (gl and gl.LoadFont and gl.LoadFont('FreeSansBold.otf', 24, 6, 2))
+  end
+  local position = WG.topbar and WG.topbar.GetPosition and WG.topbar.GetPosition()
+  local topbar = position and {
+    position = position,
+    skew = WG.topbar.GetSkewConfig and WG.topbar.GetSkewConfig(),
+    elementMargin = WG.FlowUI and WG.FlowUI.elementMargin
+  }
+  local area = Panel.area(panel.viewSizeX, panel.viewSizeY, topbar, {Spring.GetMiniMapGeometry()})
+  panel.fontSize = Panel.fontSize(area)
+  panel.buttons = Panel.layout(hints:list(), area, measureText, panel.language)
+  panel.version, panel.isDirty = hints:version(), false
+  return panel.buttons
+end
+
+function widget:ViewResize(viewSizeX, viewSizeY)
+  panel.viewSizeX, panel.viewSizeY, panel.isDirty = viewSizeX, viewSizeY, true
+end
+
+function widget:IsAbove(x, y)
+  return isHintMode() and Panel.hit(panelButtons(), x, y) ~= nil
+end
+
+-- A click on a button is the button's, even when its hint turns out to be over.
+function widget:MousePress(x, y, button)
+  if button ~= 1 or not isHintMode() then
+    return false
+  end
+  local hint = Panel.hit(panelButtons(), x, y)
+  if not hint then
+    return false
+  end
+  hints:refresh(eco.need)
+  for _, listed in ipairs(hints:list()) do
+    if listed == hint then
+      goToHint(hint)
+    end
+  end
+  return true
+end
+
+function widget:DrawScreen()
+  if isHintMode() and #hints:list() > 0 then
+    Panel.draw(gl, GL, panelButtons(), panel.seconds, panel.font, panel.fontSize)
+  end
+end
+
+local function footprintOf(unitDefID, facing)
+  return Placement.halfExtents(UnitDefs[unitDefID], facing)
+end
+
+function widget:DrawWorld()
+  if isHintMode() then
+    Panel.drawSpots(gl, GL, hints:list(), footprintOf, Spring.GetGroundHeight)
+  end
 end
 
 -- A player who becomes a spectator (resigned, or the team died) has no builders to direct.
@@ -476,6 +639,7 @@ function widget:PlayerChanged()
 end
 
 function widget:Shutdown()
+  widgetHandler:RemoveAction('eco_cons_hint_mode')
   WG['eco_cons'] = nil
 end
 
@@ -501,6 +665,8 @@ if ECO_CONS_TEST then
     roster = function() return roster end,
     queues = function() return queues end,
     pass = function() return pass end,
+    hints = function() return hints end,
+    panelButtons = panelButtons,
     rescanBuilders = rescanBuilders,
     setResponsivenessSpeed = applyResponsivenessSpeed,
     gameFrameModulo = GameFrameModulo,

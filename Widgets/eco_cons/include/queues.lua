@@ -42,8 +42,9 @@ function Queues.hasMultiSlotBuildQueue(queue)
 end
 
 -- engine: Spring. context: {teamId, unitDefs, defs (Defs.build), roster, newSetList,
--- isInBuildRange(builderId, targetId), report(kind, builderId), onLost(builderId) for a builder
--- whose queue can no longer be read}.
+-- isInBuildRange(builderId, targetId), report(kind, builderId), giveRemovals(builderId, removals)
+-- for the REMOVEs of stale commands, onLost(builderId) for a builder whose queue can no longer be
+-- read}.
 function Queues.new(engine, context)
   return setmetatable({
     engine = engine,
@@ -178,7 +179,7 @@ function Queues:clean(builderId, queue)
   end
   builder.removeSentFrames = sent
   if #removals > 0 then
-    self.engine.GiveOrderArrayToUnit(builderId, removals)
+    self.context.giveRemovals(builderId, removals)
   end
   self.cleaned[builderId] = kept
   return kept

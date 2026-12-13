@@ -1,0 +1,278 @@
+-- luacheck: globals setmetatable
+-- Hint mode: what eco cons would have ordered, kept as at most one hint per eco need for the player
+-- to act on. It takes the place of the orders object (same methods), so batch assignment and
+-- placement keep deciding while nothing is ordered. The per-builder moves are not hinted.
+
+local function sibling(name)
+  return include('Widgets/eco_cons/include/' .. name .. '.lua')
+end
+
+local Defs = sibling('defs')
+
+local Hints = {}
+Hints.__index = Hints
+
+local PLACE_HINT_FRAMES = 600 -- two placement cooldowns: a round still needed is offered again within this
+
+-- engine: Spring. context: {unitDefs}.
+function Hints.new(engine, context)
+  return setmetatable({
+    engine = engine,
+    context = context,
+    byType = {},   -- eco type -> hint
+    ordered = {},  -- the hints, most urgent first
+    previous = {}, -- scratch for telling whether the order changed
+    need = {},     -- eco type -> need, from the last refresh
+    changes = 0
+  }, Hints)
+end
+
+-- per-builder orders and queue cleanup give nothing to hint
+function Hints.insertFront() end
+function Hints.remove() end
+function Hints.removeStale() end
+
+-- Bumps whenever the list or what it shows changes, so a view rebuilds only then.
+function Hints:version()
+  return self.changes
+end
+
+function Hints:changed()
+  self.changes = self.changes + 1
+end
+
+function Hints:list()
+  return self.ordered
+end
+
+function Hints:labelOf(unitDefID)
+  local unitDef = self.context.unitDefs[unitDefID]
+  return unitDef and unitDef.translatedHumanName or '?'
+end
+
+local function sameIds(a, b)
+  if #a ~= #b then
+    return false
+  end
+  for i = 1, #a do
+    if a[i] ~= b[i] then
+      return false
+    end
+  end
+  return true
+end
+
+-- The plan entry becomes its type's assist hint unless that hint is held. The same target offered
+-- again keeps the hint, and with it whether the player has been to it.
+function Hints:offerAssist(entry)
+  local current = self.byType[entry.ecoType]
+  if current and current.held then
+    return
+  end
+  if current and current.kind == 'assist' and current.targetId == entry.targetId then
+    if not sameIds(current.builderIds, entry.builderIds) then
+      current.builderIds = entry.builderIds
+      self:changed()
+    end
+    return
+  end
+  local engine = self.engine
+  local x, y, z = engine.GetUnitBasePosition(entry.targetId)
+  if not x then
+    return
+  end
+  local unitDefID = engine.GetUnitDefID(entry.targetId)
+  self.byType[entry.ecoType] = {
+    ecoType = entry.ecoType,
+    kind = 'assist',
+    targetId = entry.targetId,
+    builderIds = entry.builderIds,
+    unitDefID = unitDefID,
+    label = self:labelOf(unitDefID),
+    x = x,
+    y = y,
+    z = z,
+    visited = false,
+    held = false
+  }
+  self:changed()
+end
+
+-- plan: Assign.plan's entries. Per eco type the entry with the most builders is hinted; a type the
+-- plan leaves out loses its unheld assist hint.
+function Hints:assignPlan(plan)
+  local best = {}
+  for _, entry in ipairs(plan) do
+    local current = best[entry.ecoType]
+    if not current or #entry.builderIds > #current.builderIds then
+      best[entry.ecoType] = entry
+    end
+  end
+  for _, ecoType in ipairs(Defs.ECO_TYPES) do
+    local current = self.byType[ecoType]
+    if best[ecoType] then
+      self:offerAssist(best[ecoType])
+    elseif current and current.kind == 'assist' and not current.held then
+      self.byType[ecoType] = nil
+      self:changed()
+    end
+  end
+  self:sort()
+end
+
+-- A placement round: the builder, the building and its spots {x, y, z, facing}.
+function Hints:place(ecoType, builderId, unitDefID, _unitName, spots)
+  local current = self.byType[ecoType]
+  if current and current.held then
+    return
+  end
+  local first = spots[1]
+  local frame = self.engine.GetGameFrame()
+  local isSameRound = current and current.kind == 'place' and current.unitDefID == unitDefID and
+    current.builderIds[1] == builderId and current.x == first.x and current.z == first.z
+  if isSameRound then
+    current.offeredFrame = frame
+    if #current.spots ~= #spots then
+      current.spots = spots
+      self:changed()
+    end
+    return
+  end
+  self.byType[ecoType] = {
+    ecoType = ecoType,
+    kind = 'place',
+    builderIds = {builderId},
+    unitDefID = unitDefID,
+    label = self:labelOf(unitDefID),
+    spots = spots,
+    facing = first.facing,
+    x = first.x,
+    y = first.y,
+    z = first.z,
+    offeredFrame = frame,
+    visited = false,
+    held = false
+  }
+  self:changed()
+  self:sort()
+end
+
+-- Drops the hint's dead builders; false once none is left.
+function Hints:keepLiveBuilders(hint)
+  local engine = self.engine
+  local alive = 0
+  for _, builderId in ipairs(hint.builderIds) do
+    if engine.GetUnitDefID(builderId) ~= nil then
+      alive = alive + 1
+    end
+  end
+  if alive == #hint.builderIds then
+    return alive > 0
+  end
+  local live = {}
+  for _, builderId in ipairs(hint.builderIds) do
+    if engine.GetUnitDefID(builderId) ~= nil then
+      live[#live + 1] = builderId
+    end
+  end
+  hint.builderIds = live
+  self:changed()
+  return alive > 0
+end
+
+-- Whether the hint still asks for something: an assist until its target is finished or a builder
+-- works on it; a place round until its builder holds the build order, or for PLACE_HINT_FRAMES
+-- after it was last offered. While the player is on a place round it stays, its spots outlined,
+-- however many of them are queued already.
+function Hints:isOpen(hint, frame)
+  if not self:keepLiveBuilders(hint) then
+    return false
+  end
+  local engine = self.engine
+  if hint.kind == 'assist' then
+    local build = select(5, engine.GetUnitHealth(hint.targetId))
+    if not build or build >= 1 then
+      return false
+    end
+    for _, builderId in ipairs(hint.builderIds) do
+      if engine.GetUnitIsBuilding(builderId) == hint.targetId then
+        return false
+      end
+    end
+    return true
+  end
+  if hint.held then
+    return true
+  end
+  for _, command in ipairs(engine.GetUnitCommands(hint.builderIds[1], 20) or {}) do
+    if command.id == -hint.unitDefID then
+      return false
+    end
+  end
+  return frame - hint.offeredFrame <= PLACE_HINT_FRAMES
+end
+
+-- Drops what is satisfied or stale and orders the rest by need. need: eco type -> 0..1.
+function Hints:refresh(need)
+  self.need = need
+  local frame = self.engine.GetGameFrame()
+  for ecoType, hint in pairs(self.byType) do
+    if not self:isOpen(hint, frame) then
+      self.byType[ecoType] = nil
+      self:changed()
+    end
+  end
+  self:sort()
+end
+
+-- Most urgent first, ties in Defs.ECO_TYPES order; in place, so an unchanged order costs nothing.
+function Hints:sort()
+  local ordered, previous, need = self.ordered, self.previous, self.need
+  local previousCount = #ordered
+  for i = 1, previousCount do
+    previous[i] = ordered[i]
+    ordered[i] = nil
+  end
+  for _, ecoType in ipairs(Defs.ECO_TYPES) do
+    if self.byType[ecoType] then
+      ordered[#ordered + 1] = self.byType[ecoType]
+    end
+  end
+  for i = 2, #ordered do
+    local hint, j = ordered[i], i - 1
+    while j >= 1 and (need[ordered[j].ecoType] or 0) < (need[hint.ecoType] or 0) do
+      ordered[j + 1] = ordered[j]
+      j = j - 1
+    end
+    ordered[j + 1] = hint
+  end
+  local isSame = previousCount == #ordered
+  for i = 1, previousCount do
+    isSame = isSame and previous[i] == ordered[i]
+    previous[i] = nil
+  end
+  if not isSame then
+    self:changed()
+  end
+end
+
+-- The player went to the hint: it stays as it is until satisfied or released.
+function Hints:hold(hint)
+  hint.held = true
+  self:changed()
+end
+
+function Hints:releaseAll()
+  for _, hint in pairs(self.byType) do
+    hint.held = false
+  end
+  self:changed()
+end
+
+function Hints:clear()
+  self.byType = {}
+  self:sort()
+  self:changed()
+end
+
+return Hints

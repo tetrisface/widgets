@@ -1,15 +1,11 @@
--- luacheck: globals dofile setmetatable
+-- luacheck: globals setmetatable
 -- What one builder does in a builder pass, in order: wake from a WAIT while a resource overflows;
 -- when idle or assisting, repair the most damaged unit around, reclaim wrecks for what is short or
 -- clear weak ones; leave a frame others are about to finish for its own next build; reclaim for a
 -- stall on the way; finish the further-along frame of the building it is on.
 
 local function sibling(name)
-  local path = 'LuaUI/Widgets/eco_cons/include/' .. name .. '.lua'
-  if VFS and VFS.Include then
-    return VFS.Include(path)
-  end
-  return dofile((path:gsub('^LuaUI/', '')))
+  return include('Widgets/eco_cons/include/' .. name .. '.lua')
 end
 
 local Defs = sibling('defs')
