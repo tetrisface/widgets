@@ -58,9 +58,16 @@ end
 
 section('dropdown options')
 do
-	eq(values(Controls.AggregationOptions(10, 8)), '1,2,4,8', 'window sizes with a complete window, plus the current one')
-	eq(values(Controls.AggregationOptions(3, 1)), '1,2', 'sizes without a complete window are not offered')
+	eq(values(Controls.AggregationOptions(10, 8)), '1,2,8', 'window sizes with four complete windows, plus the current one')
+	eq(values(Controls.AggregationOptions(12, 1)), '1,2', 'sizes with fewer windows are not offered')
 	eq(values(Controls.AggregationOptions(0, 8)), '1,2,4,8', 'every size before the data is known')
+
+	local steps = {}
+	for _, raw in ipairs({ 0, 7, 8, 16, 31, 32 }) do
+		steps[#steps + 1] = Controls.Aggregation(raw, 8)
+	end
+	eq(table.concat(steps, ','), '1,1,2,4,4,8', 'the window size steps up to the chosen one as windows complete')
+	eq(Controls.Aggregation(100, 2), 2, 'never past the chosen window size')
 
 	local state = { graphMode = 'absolute', graphDeflated = true, groupByAlly = false, selectedAllyTeam = nil, windowAggregation = 4 }
 	local single = Controls.Dropdowns(state, { 0 }, 40)
