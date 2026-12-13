@@ -40,10 +40,11 @@ local RELOAD_POLL_SECONDS = 2
 
 -- Dev loop: a widget whose file changed on disk is reloaded, so an edit takes effect in the running game.
 local WATCHED = {
-  {name = 'eco cons', file = 'LuaUI/Widgets/eco_cons.lua'},
+  {name = 'eco cons', file = 'LuaUI/Widgets/eco_cons/eco_cons.lua'},
   {name = 'eco cons jev', file = 'LuaUI/Widgets/eco_cons_jev.lua'},
   {name = 'eco cons eval', file = 'LuaUI/Widgets/eco_cons_eval.lua'}
 }
+local ECO_CONS_INCLUDES = 'LuaUI/Widgets/eco_cons/include/' -- a change to any of its modules reloads eco cons too
 
 -- decision kinds that send a builder to work on a unit
 local DIRECTING = {assign_power = true, assign_energy = true, assign_mMM = true, finish_neighbour = true, repair_damaged = true}
@@ -552,6 +553,9 @@ function widget:Initialize()
       buildDistanceByDefID[unitDefID] = unitDef.buildDistance
       immobileDefIDs[unitDefID] = not unitDef.canMove
     end
+  end
+  for _, file in ipairs(VFS.DirList(ECO_CONS_INCLUDES, '*.lua', VFS.RAW)) do
+    WATCHED[#WATCHED + 1] = {name = 'eco cons', file = file}
   end
   for _, watch in ipairs(WATCHED) do
     watch.loaded = VFS.LoadFile(watch.file, VFS.RAW)
