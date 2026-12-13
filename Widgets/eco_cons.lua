@@ -120,13 +120,7 @@ local Placement = {
   lastFrame = {},             -- eco type -> frame a round of it was last placed or still under way
   pending = {},               -- eco type -> {builderId, unitDefID} of the round its builder still has to work off
   enabled = true,             -- cleared for the rest of the game when placement faults
-  utilization = 0,            -- share of the roster's build power that is building something, from Builders()
-  -- advisor seam: an outside widget may judge a due round before it is placed (see placeOrAwaitAdvice)
-  openRounds = {},            -- eco type -> frame its round became due
-  advice = {},                -- eco type -> {frame, family, place} from the advisor
-  advisorMode = nil,          -- 'act': a due round waits ADVICE_WAIT_FRAMES for advice
-  ADVICE_WAIT_FRAMES = 90,
-  ADVICE_MAX_AGE_FRAMES = 150
+  utilization = 0             -- share of the roster's build power that is building something, from Builders()
 }
 local defEnergyScore = {}
 local defMetalMMScore = {}
@@ -485,9 +479,6 @@ function widget:Initialize()
   Placement.pending = {}
   Placement.enabled = true
   Placement.utilization = 0
-  Placement.openRounds = {}
-  Placement.advice = {}
-  Placement.advisorMode = nil
 
   local myUnits = GetTeamUnits(myTeamId)
   for _, unitID in ipairs(myUnits) do
@@ -572,9 +563,6 @@ function widget:Initialize()
       applyResponsivenessSpeed(math.max(0.25, math.min(4, value)))
     end,
     setDecisionSink = function(sink) decisionSink = sink end,
-    getAdvisorContext = function() return Placement.advisorContext(Spring.GetGameFrame()) end,
-    setAdvisorMode = function(mode) Placement.advisorMode = mode end,
-    setAdvice = function(ecoType, advice) Placement.advice[ecoType] = advice end,
     ecoTypeOf = function(unitDefID)
       for name, group in pairs(ecoBuildingTypeDefIds) do
         if group.map[unitDefID] then return name end
@@ -1978,51 +1966,22 @@ function Placement.buildPowerShortfall()
   return Placement.buildPowerFeedable(metal.supply - metal.expenseActual, energy.supply - energy.expenseActual)
 end
 
--- Every family of the type the team owns, as {family, unit, owned, investment, cost, perBuilding},
--- described by the version it owns the most of.
-function Placement.ownedFamilies(ecoType)
-  local families = {}
-  for family, familyType in pairs(Placement.familyEcoType) do
-    if familyType == ecoType then
-      local owned, investment, mostOwned, mostOwnedDefID = 0, 0, 0, nil
-      for _, unitDefID in ipairs(Placement.familyDefIds[family]) do
-        local count = Spring.GetTeamUnitDefCount(myTeamId, unitDefID) or 0
-        owned = owned + count
-        investment = investment + count * UnitCost(UnitDefs[unitDefID])
-        if count > mostOwned then
-          mostOwned, mostOwnedDefID = count, unitDefID
-        end
-      end
-      if owned > 0 then
-        local unitDef = UnitDefs[mostOwnedDefID]
-        families[#families + 1] = {
-          family = family,
-          unit = unitDef.name,
-          owned = owned,
-          investment = investment,
-          cost = UnitCost(unitDef),
-          perBuilding = Placement.perBuilding(ecoType, unitDef)
-        }
-      end
-    end
-  end
-  return families
-end
-
 -- The family the player has put the most resources into (units x cost). Counting units alone
 -- would keep extending whatever was spammed early, long after the player moved up a tier.
-function Placement.mostInvested(families)
-  local best
-  for _, family in ipairs(families) do
-    if not best or family.investment > best.investment then
-      best = family
+function Placement.dominantFamily(ecoType)
+  local best, bestInvestment = nil, 0
+  for family, familyType in pairs(Placement.familyEcoType) do
+    if familyType == ecoType then
+      local investment = 0
+      for _, unitDefID in ipairs(Placement.familyDefIds[family]) do
+        investment = investment + (Spring.GetTeamUnitDefCount(myTeamId, unitDefID) or 0) * UnitCost(UnitDefs[unitDefID])
+      end
+      if investment > bestInvestment then
+        best, bestInvestment = family, investment
+      end
     end
   end
-  return best and best.family
-end
-
-function Placement.dominantFamily(ecoType)
-  return Placement.mostInvested(Placement.ownedFamilies(ecoType))
+  return best
 end
 
 -- Every standing building of the family as a footprint {x, z, halfX, halfZ, facing}.
@@ -2295,11 +2254,9 @@ function Placement.openAdjacentSpots(unitDefID, cluster, count, queued)
   return spots
 end
 
-function Placement.PlaceOne(ecoType, gameFrame, advisedFamily)
-  local isAdvised = Placement.familyEcoType[advisedFamily] == ecoType
-  local family = isAdvised and advisedFamily or Placement.dominantFamily(ecoType)
+function Placement.PlaceOne(ecoType, gameFrame)
+  local family = Placement.dominantFamily(ecoType)
   if not family then return emitDecision('noplace_family') end
-  if isAdvised then emitDecision('advised_family') end
   local anchors = Placement.standingAnchors(family)
   if #anchors == 0 then return emitDecision('noplace_anchor') end
   local builderId, unitDefID = Placement.leastBusyBuilder(family, anchors, gameFrame)
@@ -2374,57 +2331,9 @@ function Placement.PlaceForNeeds(gameFrame)
       end
     end
     if isDue then
-      -- stays set through the tick after placing, so an advisor that only watches still sees the round
-      Placement.openRounds[ecoType] = Placement.openRounds[ecoType] or gameFrame
-      Placement.placeOrAwaitAdvice(ecoType, gameFrame)
-    else
-      Placement.openRounds[ecoType] = nil
+      Placement.PlaceOne(ecoType, gameFrame)
     end
   end
-end
-
--- With an advisor acting, a due round waits a moment for its advice. Without one, or when the
--- advice does not come in time, the round goes ahead on the heuristics: the advisor can change
--- which family is extended or call the round off, never stall placement.
-function Placement.placeOrAwaitAdvice(ecoType, gameFrame)
-  local advice = Placement.advice[ecoType]
-  if advice and gameFrame - advice.frame > Placement.ADVICE_MAX_AGE_FRAMES then
-    advice = nil
-  end
-  local waitedFrames = gameFrame - Placement.openRounds[ecoType]
-  if Placement.advisorMode == 'act' and not advice and waitedFrames < Placement.ADVICE_WAIT_FRAMES then
-    return emitDecision('await_advice')
-  end
-  Placement.advice[ecoType] = nil
-  if advice and advice.place == false then
-    Placement.lastFrame[ecoType] = gameFrame
-    return emitDecision('advised_against')
-  end
-  Placement.PlaceOne(ecoType, gameFrame, advice and advice.family)
-end
-
--- What an advisor needs to judge the due rounds: plain numbers and names, no engine handles.
-function Placement.advisorContext(gameFrame)
-  local rounds = {}
-  for ecoType, openFrame in pairs(Placement.openRounds) do
-    local families = Placement.ownedFamilies(ecoType)
-    rounds[#rounds + 1] = {
-      ecoType = ecoType,
-      openFrame = openFrame,
-      shortfall = Placement.shortfall(ecoType),
-      heuristicFamily = Placement.mostInvested(families),
-      families = families
-    }
-  end
-  return {
-    frame = gameFrame,
-    metal = readResourceSnapshot('metal'),
-    energy = readResourceSnapshot('energy'),
-    conversion = conversionSnapshot or readConversionSnapshot(),
-    buildSpeed = totalBuildSpeed,
-    utilization = Placement.utilization,
-    rounds = rounds
-  }
 end
 
 -- Placement is the one part that acts on the map. A fault in it switches placement off for the
