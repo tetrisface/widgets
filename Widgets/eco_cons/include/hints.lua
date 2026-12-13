@@ -15,6 +15,8 @@ Hints.__index = Hints
 local PLACE_HINT_FRAMES = 600 -- two placement cooldowns: a round still needed is offered again within this
 local SPOT_REACH = 8          -- elmos: a queued build this close to a spot is on it (build positions snap to 8)
 local BUILD_SPOT_BLOCKED = 0  -- Spring.TestBuildOrder: a building stands there
+local MUTE_FRAMES = 60 * 30   -- a muted need stays quiet this long at most
+local MUTE_NEED_DROP = 0.15   -- or until its need falls this far below where it was muted
 
 -- engine: Spring. context: {unitDefs}.
 function Hints.new(engine, context)
@@ -25,6 +27,7 @@ function Hints.new(engine, context)
     ordered = {},  -- the hints, most urgent first
     previous = {}, -- scratch for telling whether the order changed
     need = {},     -- eco type -> need, from the last refresh
+    muted = {},    -- eco type -> {untilFrame, need}: its hint is kept up to date but not listed
     changes = 0
   }, Hints)
 end
@@ -252,10 +255,54 @@ function Hints:keepOpenSpots(hint)
   return true
 end
 
--- Drops what is satisfied or stale and orders the rest by need. need: eco type -> 0..1.
+-- The player cannot act on the need's hint now: it is not listed for MUTE_FRAMES, or until the
+-- need falls MUTE_NEED_DROP below need (its level now).
+function Hints:mute(ecoType, need)
+  self.muted[ecoType] = {untilFrame = self.engine.GetGameFrame() + MUTE_FRAMES, need = need or 0}
+  local hint = self.byType[ecoType]
+  if hint then
+    hint.held = false
+  end
+  self:changed()
+  self:sort()
+end
+
+function Hints:unmuteAll()
+  self.muted = {}
+  self:changed()
+  self:sort()
+end
+
+-- Whether a muted need has a hint waiting.
+function Hints:hasMuted()
+  for ecoType in pairs(self.muted) do
+    if self.byType[ecoType] then
+      return true
+    end
+  end
+  return false
+end
+
+function Hints:isListed(hint)
+  for _, listed in ipairs(self.ordered) do
+    if listed == hint then
+      return true
+    end
+  end
+  return false
+end
+
+-- Drops what is satisfied or stale, ends mutes that ran out, and orders the rest by need.
+-- need: eco type -> 0..1.
 function Hints:refresh(need)
   self.need = need
   local frame = self.engine.GetGameFrame()
+  for ecoType, mute in pairs(self.muted) do
+    if frame >= mute.untilFrame or mute.need - (need[ecoType] or 0) >= MUTE_NEED_DROP - 1e-6 then
+      self.muted[ecoType] = nil
+      self:changed()
+    end
+  end
   for ecoType, hint in pairs(self.byType) do
     if not self:isOpen(hint, frame) then
       self.byType[ecoType] = nil
@@ -265,7 +312,8 @@ function Hints:refresh(need)
   self:sort()
 end
 
--- Most urgent first, ties in Defs.ECO_TYPES order; in place, so an unchanged order costs nothing.
+-- The unmuted hints, most urgent first, ties in Defs.ECO_TYPES order; in place, so an unchanged
+-- order costs nothing.
 function Hints:sort()
   local ordered, previous, need = self.ordered, self.previous, self.need
   local previousCount = #ordered
@@ -274,7 +322,7 @@ function Hints:sort()
     ordered[i] = nil
   end
   for _, ecoType in ipairs(Defs.ECO_TYPES) do
-    if self.byType[ecoType] then
+    if self.byType[ecoType] and not self.muted[ecoType] then
       ordered[#ordered + 1] = self.byType[ecoType]
     end
   end
@@ -311,6 +359,7 @@ end
 
 function Hints:clear()
   self.byType = {}
+  self.muted = {}
   self:sort()
   self:changed()
 end

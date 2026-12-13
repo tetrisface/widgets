@@ -59,6 +59,7 @@ local BATCH_ORDER_INTERVAL = 4         -- frames between batch orders
 local MIN_ASSIGN_SECONDS = 1           -- a target its current builders finish sooner gets nobody else: the order would land on a finished unit
 local RESPONSIVENESS_PRESETS = {1, 1.5, 2, 3, 4}
 local HIGHLIGHT_OPTIONS = {duration = 25, radius = 2, heightCoefficient = 5}
+local LEFT_BUTTON, RIGHT_BUTTON = 1, 3
 
 local responsivenessSpeed = 1
 local waitGameFramesDefault = 30
@@ -72,6 +73,7 @@ local defs, roster, queues, dispatch, placement, passContext
 local orders, controlOrders, hints
 local navigator -- takes the player to hints and back
 local keyGo, keyBack -- Ctrl+W and Ctrl+E, taken only while there is something to go to or come back from
+local hasOrderedSinceGo = false -- the player gave an order since the last hint gone to
 -- the hint buttons, laid out again only when the hints or the view change
 local panel = {buttons = {}, version = -1, isDirty = true, fontSize = 0, seconds = 0}
 local forcedHintMode = false -- the developer toggle, for trying hint mode where orders are allowed
@@ -384,7 +386,26 @@ local function goToHint(hint)
   end
   hints:hold(hint)
   navigator:go(hint)
+  hasOrderedSinceGo = false
   return true
+end
+
+local function muteHint(hint)
+  hints:mute(hint.ecoType, eco.need[hint.ecoType])
+end
+
+-- Ctrl+W again with no order given since the last one means "not now": that hint is muted and the
+-- next one gone to. With every hint muted, Ctrl+W brings them all back.
+local function goToNextHint()
+  hints:refresh(eco.need)
+  local skipped = navigator:isRunning() and navigator:lastGoneTo()
+  if skipped and not hasOrderedSinceGo and hints:isListed(skipped) then
+    muteHint(skipped)
+  end
+  if #hints:list() == 0 and hints:hasMuted() then
+    hints:unmuteAll()
+  end
+  return goToHint(navigator:nextOf(hints:list()))
 end
 
 local function toggleHintMode()
@@ -540,8 +561,7 @@ function widget:KeyPress(key, mods, _isRepeat)
     return false
   end
   if key == keyGo then
-    hints:refresh(eco.need)
-    return goToHint(navigator:nextOf(hints:list()))
+    return goToNextHint()
   end
   if key == keyBack and navigator:isRunning() then
     navigator:back()
@@ -598,8 +618,10 @@ function widget:IsAbove(x, y)
 end
 
 -- A click on a button is the button's, even when its hint turns out to be over.
+-- Left-click goes to the button's hint, right-click mutes it. A click on a button is the button's,
+-- even when its hint turns out to be over.
 function widget:MousePress(x, y, button)
-  if button ~= 1 or not isHintMode() then
+  if (button ~= LEFT_BUTTON and button ~= RIGHT_BUTTON) or not isHintMode() then
     return false
   end
   local hint = Panel.hit(panelButtons(), x, y)
@@ -607,12 +629,20 @@ function widget:MousePress(x, y, button)
     return false
   end
   hints:refresh(eco.need)
-  for _, listed in ipairs(hints:list()) do
-    if listed == hint then
+  if hints:isListed(hint) then
+    if button == RIGHT_BUTTON then
+      muteHint(hint)
+    else
       goToHint(hint)
     end
   end
   return true
+end
+
+-- Any order the player gives counts as acting on the hint gone to.
+function widget:CommandNotify()
+  hasOrderedSinceGo = true
+  return false
 end
 
 function widget:DrawScreen()

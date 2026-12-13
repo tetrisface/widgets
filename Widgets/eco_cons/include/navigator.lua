@@ -19,6 +19,11 @@ function Navigator:isRunning()
   return self.saved ~= nil
 end
 
+-- The hint this run went to last; nil outside a run.
+function Navigator:lastGoneTo()
+  return self.last
+end
+
 local function liveBuilders(engine, builderIds)
   local live = {}
   for _, builderId in ipairs(builderIds) do
