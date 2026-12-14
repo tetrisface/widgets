@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Time Weighted Team Stats: launch trailer</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="trailer.css">
+<body>
+<div id="frame">
+	<canvas id="bg" width="1920" height="1080"></canvas>
+
+	<div id="shake">
+		<!-- 0:00 studio card -->
+		<section id="studio" class="scene center">
+			<div id="studioArm">🦾</div>
+			<div id="studioName">ROBOT MAN PICTURES</div>
+			<div id="studioSub">presents</div>
+		</section>
+
+		<!-- 0:01.7 in a world -->
+		<section id="world" class="scene center">
+			<div id="worldA">IN A WORLD…</div>
+			<div id="worldB">WHERE RAW TOTALS <span class="lie">LIE</span></div>
+		</section>
+
+		<!-- 0:05 the scoreboard and the chat -->
+		<section id="carried" class="scene">
+			<div id="board">
+				<div class="boardHead"><span>END OF GAME</span><b>METAL PRODUCED</b><i>raw totals</i></div>
+				<ol id="boardRows"></ol>
+			</div>
+			<div id="chatLarry" class="chat"><b style="color:#b388ff">LateGameLarry</b>: gg ez. i carried 😎</div>
+			<div id="chatGary" class="chat"><b style="color:#33d9f2">EarlyGameGary</b>: …</div>
+		</section>
+
+		<!-- 0:08 eco inflation, enhance -->
+		<section id="inflation" class="scene">
+			<div id="chartTitle">METAL INCOME · THE WHOLE GAME</div>
+			<div id="chartBox">
+				<svg id="chart" viewBox="0 0 1500 700" width="1500" height="700">
+					<defs>
+						<linearGradient id="areaFill" x1="0" y1="0" x2="0" y2="1">
+							<stop offset="0" stop-color="#ff2d95" stop-opacity="0.75"/>
+							<stop offset="1" stop-color="#7a2cff" stop-opacity="0.08"/>
+						</linearGradient>
+						<clipPath id="chartReveal"><rect id="chartRevealRect" x="0" y="0" width="0" height="700"/></clipPath>
+					</defs>
+					<g id="chartZoom">
+						<g id="chartGrid"></g>
+						<g clip-path="url(#chartReveal)">
+							<path id="chartArea" fill="url(#areaFill)"/>
+							<path id="chartLine" fill="none" stroke="#ff7ac0" stroke-width="5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+						</g>
+						<g id="earlyMark">
+							<rect id="earlyBox" x="0" y="0" width="0" height="0" fill="rgba(77,240,200,0.10)" stroke="#4df0c8" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="8 6"/>
+						</g>
+					</g>
+				</svg>
+				<div id="inflationTag">ECO INFLATION <b>×67</b></div>
+				<div id="finder"><i></i><i></i><i></i><i></i></div>
+				<div id="earlyLabel"><b>YOUR ENTIRE EARLY GAME</b><span>10 minutes of work · 2.8% of the raw total</span></div>
+			</div>
+			<div id="enhance">ENHANCE</div>
+			<div id="zoomHud">ZOOM <b id="zoomValue">1×</b></div>
+		</section>
+
+		<!-- 0:16 the title -->
+		<section id="title" class="scene center">
+			<div id="titleLockup">
+				<div class="titleLine"><span id="wTime" class="chrome">TIME</span> <span id="wWeighted" class="chrome">WEIGHTED</span></div>
+				<div class="titleLine"><span id="wTeam" class="chrome">TEAM</span> <span id="wStats" class="chrome">STATS</span></div>
+			</div>
+			<div id="titleSub">A WIDGET FOR BEYOND ALL REASON</div>
+			<div id="titleStamp" class="stamp">REBUILT IN PLAIN OPENGL</div>
+		</section>
+
+		<!-- 0:42 rest in peace -->
+		<section id="rmlui" class="scene center">
+			<div id="grave">
+				<div id="graveStone">
+					<small>R.I.P.</small>
+					<b>RmlUi edition</b>
+					<span>2026 – 2026</span>
+					<em>"disabled for performance"</em>
+				</div>
+				<div id="graveBase"></div>
+				<div id="candles">🕯️&nbsp;&nbsp;&nbsp;💐&nbsp;&nbsp;&nbsp;🕯️</div>
+			</div>
+			<div id="disabledStamp" class="stamp red">DISABLED</div>
+			<div id="back">IT'S BACK.</div>
+		</section>
+
+		<!-- the widget, in every scene that shows it -->
+		<div id="widget3d">
+			<div id="widgetWrap">
+				<div id="glass"></div>
+				<canvas id="widget" width="1500" height="1280"></canvas>
+				<div id="nowLine"><b>NOW</b></div>
+				<div id="rowLarry" class="rowBox"></div>
+				<div id="rowGary" class="rowBox"></div>
+				<div id="tagLarry" class="rowTag"></div>
+				<div id="tagGary" class="rowTag"></div>
+				<svg id="cursor" width="34" height="44" viewBox="0 0 34 44">
+					<path d="M3 2 L3 34 L11 27 L16.5 40 L22 37.5 L16.5 25 L27 25 Z" fill="#fff" stroke="#0a0f18" stroke-width="2.5" stroke-linejoin="round"/>
+				</svg>
+			</div>
+		</div>
+
+		<!-- callouts beside the widget -->
+		<section id="callouts" class="scene">
+			<div id="miniLogo">TIME WEIGHTED <b>TEAM STATS</b></div>
+			<div id="clock"><span>GAME TIME</span><b id="clockValue">00:00</b><i id="clockSpeed">▶▶</i></div>
+
+			<div id="coEra" class="callout right">
+				<small>NO MORE INFLATION</small>
+				<h2>EVERY WINDOW,<br><em>ITS OWN ERA</em></h2>
+				<p>Each slice of the game is scored<br>against what everyone made<br><b>at that moment</b>. Early game counts.<br>Finally.</p>
+			</div>
+			<div id="coLive" class="callout right">
+				<small><span class="dot"></span> LIVE</small>
+				<h2>RIGHT UP<br><em>TO NOW</em></h2>
+				<p>The engine snapshots every 15 seconds.<br>The graph and the table keep going<br><b>every second</b>.</p>
+			</div>
+			<div id="coHover" class="callout left">
+				<small>POINT AT IT</small>
+				<h2>HOVER A BAND,<br><em>DIM THE REST</em></h2>
+				<p>Name, value and share, right on<br>the band. <b>Share lines</b> show who<br>is ahead right now.</p>
+			</div>
+			<div id="coModes" class="topCallout">
+				<small>THREE GRAPH MODES</small>
+				<div id="modeName" class="big chrome">NORMALIZED</div>
+				<p>8 stats · 4 window sizes · 4 curve styles</p>
+			</div>
+			<div id="coTable" class="topCallout">
+				<small id="tableKicker">THE TABLE SAYS</small>
+				<div id="tableHead" class="big chrome">RAW TOTALS</div>
+				<p id="tableText">Larry made the most metal. Case closed?</p>
+			</div>
+		</section>
+
+		<!-- 0:46 plain OpenGL -->
+		<section id="opengl" class="scene">
+			<div id="openglStamp" class="stamp">PLAIN OPENGL · NO RMLUI</div>
+			<div id="chips">
+				<span>0 kB / frame idle</span><span>display lists</span><span>~0.2 ms live update</span>
+			</div>
+		</section>
+
+		<!-- 0:49 the critics -->
+		<section id="reviews" class="scene center">
+			<div id="reviewsHead">CRITICS AGREE</div>
+			<div id="review1" class="review"><div class="stars">★★★★★</div><q>I can finally prove I carried.</q><cite>an eco player</cite></div>
+			<div id="review2" class="review"><div class="stars one">★☆☆☆☆</div><q>Turns out I did not carry.</q><cite>the same eco player</cite></div>
+			<div id="review3" class="review"><div class="stars">★★★★★</div><q>Zero kilobytes per frame. I'm bored.</q><cite>the Lua garbage collector</cite></div>
+		</section>
+
+		<!-- 0:54 out now -->
+		<section id="outro" class="scene">
+			<div id="outroTitle">
+				<div class="chrome">TIME WEIGHTED</div>
+				<div class="chrome">TEAM STATS</div>
+			</div>
+			<div id="outNow">OUT NOW</div>
+			<div id="install">
+				<div>Get it in <b>Chobby</b> → plugins downloader</div>
+				<div class="dim">or github.com/tetrisface/community-widgets</div>
+			</div>
+			<div id="credit">a widget by <b>tetrisface</b> · for Beyond All Reason</div>
+		</section>
+
+		<!-- 1:00 after the credits -->
+		<section id="stinger" class="scene center">
+			<div id="stingerText"></div>
+			<div id="stingerArm">🦾</div>
+			<div id="finePrint">No commanders were harmed in the making of this trailer. Larry is fictional. Probably.</div>
+		</section>
+	</div>
+
+	<div id="caption"></div>
+	<div id="barTop" class="bar"></div>
+	<div id="barBottom" class="bar"></div>
+	<div id="vignette"></div>
+	<div id="flash"></div>
+</div>
+<script src="replay.js"></script>
+<script type="module" src="trailer.js"></script>
+</body>
+</html>

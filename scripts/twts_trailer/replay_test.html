@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="fonts.css">
+<style>
+	body { margin: 0; background: linear-gradient(135deg, #3a1d0c, #171a2a 60%, #40101c); }
+	canvas { display: block; }
+</style>
+<canvas id="widget"></canvas>
+<script src="replay.js"></script>
+<script>
+	// ?shot=name&frame=n : draws one recorded frame, for checking the replay against the widget.
+	window.ready = (async () => {
+		const query = new URLSearchParams(location.search)
+		const lines = (await (await fetch(`build/shots/${query.get('shot') ?? 'probe'}.jsonl`)).text()).trim().split('\n')
+		const frame = JSON.parse(lines[Number(query.get('frame') ?? 0)])
+		const canvas = document.getElementById('widget')
+		canvas.width = Number(query.get('w') ?? 1500)
+		canvas.height = Number(query.get('h') ?? 1320)
+		await Replayer.loadFonts()
+		new Replayer(canvas).draw(frame)
+		return lines.length
+	})()
+</script>

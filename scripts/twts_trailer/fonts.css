@@ -1,0 +1,7 @@
+/* BAR's own faces (Poppins and Exo 2, both SIL Open Font License), served from its checkout. */
+@font-face { font-family: 'Poppins-Regular'; src: url('/fonts/Poppins-Regular.otf'); }
+@font-face { font-family: 'Poppins-Medium'; src: url('/fonts/Poppins-Medium.otf'); }
+@font-face { font-family: 'Exo2-Regular'; src: url('/fonts/Exo2-Regular.otf'); }
+@font-face { font-family: 'Exo2-SemiBold'; src: url('/fonts/Exo2-SemiBold.otf'); }
+@font-face { font-family: 'Exo2-Bold'; src: url('/fonts/exo2/Exo2-Bold.ttf'); }
+@font-face { font-family: 'Exo2-BoldItalic'; src: url('/fonts/exo2/Exo2-BoldItalic.ttf'); }
