@@ -23,11 +23,12 @@ $lines = [ordered]@{
 	modes    = "Three graph modes."
 	table    = "And the table <break time='220ms'/> tells the truth."
 	sorry    = "Sorry, <break time='120ms'/> Larry."
-	old      = "<prosody rate='+10%'>The old one ran on R M L, U I. <break time='100ms'/> It got disabled.</prosody>"
-	opengl   = "This one <break time='140ms'/> is plain open G L."
-	critics  = "Critics agree."
-	outnow   = "Time Weighted Team Stats. <break time='300ms'/> Out now."
-	robot    = "This trailer was made by a robot. <break time='350ms'/> The robot is flexing."
+	old      = "The old one got disabled."
+	hot      = "<prosody rate='+25%'>Rebuilt with the hottest graphics tech,</prosody>"
+	year     = "of nineteen ninety-two."
+	sticker  = "Open G L compatible."
+	outtitle = "Time Weighted Team Stats."
+	outnow   = "Out now!"
 }
 
 $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(44100, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)

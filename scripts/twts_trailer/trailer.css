@@ -45,6 +45,22 @@ b { font-weight: normal; }
 	text-shadow: 0 0 18px rgba(255, 59, 78, 0.7);
 	box-shadow: 0 0 26px rgba(255, 59, 78, 0.45), inset 0 0 18px rgba(255, 59, 78, 0.25);
 }
+.stamp.gold {
+	color: var(--gold);
+	border-color: var(--gold);
+	text-shadow: 0 0 18px rgba(255, 215, 94, 0.7);
+	box-shadow: 0 0 26px rgba(255, 215, 94, 0.45), inset 0 0 18px rgba(255, 215, 94, 0.25);
+}
+.hot {
+	font-family: 'Exo2-BoldItalic';
+	background: linear-gradient(180deg, #fff7c2 0%, #ffd75e 35%, #ff8a3d 62%, #ff3b4e 100%);
+	-webkit-background-clip: text;
+	background-clip: text;
+	color: transparent;
+	filter: drop-shadow(0 0 26px rgba(255, 120, 40, 0.8)) drop-shadow(0 7px 0 rgba(40, 6, 0, 0.9));
+	padding: 0 0.12em;
+	white-space: nowrap;
+}
 
 /* Studio card */
 #studioArm { font-size: 190px; line-height: 1; filter: drop-shadow(0 0 40px rgba(77, 240, 200, 0.55)); }
@@ -164,10 +180,28 @@ b { font-weight: normal; }
 #graveBase { width: 660px; height: 44px; border-radius: 8px; background: linear-gradient(180deg, #4a4e60, #20222d); margin-top: -4px; }
 #candles { font-size: 76px; margin-top: 10px; filter: drop-shadow(0 0 22px rgba(255, 190, 90, 0.7)); }
 #disabledStamp { font-size: 128px; left: 50%; top: 430px; }
-#back { position: absolute; left: 0; right: 0; top: 60px; text-align: center; font-family: 'Exo2-BoldItalic'; font-size: 150px; text-shadow: 0 0 40px rgba(77, 240, 200, 0.9), 0 6px 0 #06241d; color: #eafffa; }
 
-/* Plain OpenGL */
-#openglStamp { left: 50%; top: 838px; font-size: 58px; }
+/* The build-up */
+#hypeKicker { font-family: 'Exo2-SemiBold'; font-size: 44px; letter-spacing: 0.5em; margin: 0 0 22px 0.5em; color: rgba(255, 255, 255, 0.85); }
+#hype .hot { font-size: 190px; line-height: 1.04; }
+
+/* The hottest graphics tech of 1992 */
+#glReveal { position: absolute; inset: 0; transform-origin: 50% 42%; }
+#glTop { position: absolute; left: 0; right: 0; top: 150px; text-align: center; font-size: 62px; letter-spacing: 0.14em; }
+#glWord { position: absolute; left: 0; right: 0; top: 232px; text-align: center; font-size: 360px; line-height: 1; }
+#glYear { left: 50%; top: 640px; font-size: 118px; }
+#glNew { position: absolute; left: 1515px; top: 205px; width: 260px; height: 260px; display: flex; align-items: center; justify-content: center; font-family: 'Exo2-BoldItalic'; font-size: 76px; color: #d8102a; background: #ffe14d; }
+#glSticker {
+	position: absolute; display: none; left: 845px; top: 640px; width: 580px; padding-top: 22px; text-align: center; overflow: hidden;
+	color: #16246b; border: 7px solid #16246b; border-radius: 30px;
+	background: linear-gradient(125deg, #f6f8fc 0%, #c5cde0 38%, #ffffff 52%, #aeb9d2 100%);
+	box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+#glSticker small, #glSticker i { position: absolute; top: 16px; font-family: 'Exo2-Bold'; font-size: 28px; letter-spacing: 0.16em; font-style: normal; }
+#glSticker small { left: 30px; }
+#glSticker i { right: 30px; color: #c2182d; }
+#glSticker b { display: block; font-family: 'Exo2-BoldItalic'; font-size: 132px; line-height: 1; margin-top: 30px; }
+#glSticker span { display: block; font-family: 'Exo2-Bold'; font-size: 50px; letter-spacing: 0.34em; padding: 8px 0 4px 0.34em; background: #16246b; color: #fff; }
 #chips { position: absolute; left: 0; right: 0; top: 46px; display: flex; justify-content: center; gap: 26px; }
 #chips span { font-family: 'Exo2-SemiBold'; font-size: 34px; padding: 10px 26px; border-radius: 40px; background: rgba(5, 1, 15, 0.7); border: 2px solid rgba(255, 255, 255, 0.3); }
 
@@ -193,11 +227,6 @@ b { font-weight: normal; }
 #install .dim { color: rgba(255, 255, 255, 0.7); font-size: 30px; }
 #credit { position: absolute; left: 104px; top: 860px; font-size: 28px; letter-spacing: 0.12em; color: rgba(255, 255, 255, 0.75); }
 #credit b { color: #fff; }
-
-/* After the credits */
-#stingerText { font-family: 'Exo2-Regular'; font-size: 58px; color: rgba(255, 255, 255, 0.92); min-height: 160px; text-align: center; line-height: 1.35; white-space: pre-line; }
-#stingerArm { font-size: 150px; line-height: 1; margin-top: 10px; transform-origin: 30% 80%; }
-#finePrint { position: absolute; left: 0; right: 0; bottom: 168px; text-align: center; font-family: 'Poppins-Regular'; font-size: 22px; color: rgba(255, 255, 255, 0.4); }
 
 /* Captions, bars, vignette, flash */
 #caption {

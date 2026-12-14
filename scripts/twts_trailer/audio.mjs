@@ -7,7 +7,7 @@ import { ROOT } from './cdp.mjs'
 import { CUES, DURATION, VOICE } from './timeline.mjs'
 
 const SR = 44100
-const LEN = Math.ceil((DURATION + 0.5) * SR)
+const LEN = Math.ceil(DURATION * SR)
 const BEAT = 0.5
 const BAR = 2
 
@@ -331,12 +331,24 @@ for (let k = 0; k < 6; k++) mix(drums, 41.25 + k * BEAT / 4, snare(0.25 + 0.06 *
 // Gary's sparkle.
 ;[81, 84, 88, 93, 96].forEach((note, k) => mix(arps, CUES.sparkle + k * 0.06, bell(note, 0.6, 0.35), 1, k % 2 ? 0.6 : -0.6))
 
-// The funeral for RmlUi: bells over a drone, a slow heartbeat, then the second drop.
-for (const t of CUES.bells) mix(fx, t, bell(45, 3.4, 0.9))
-mix(pads, 42, synth({ freq: hz(33), dur: 3.8, voices: 5, detune: 0.2, attack: 0.5, release: 0.2, cutoff: 300, q: 1 }), 0.4)
-for (const t of [42, 43, 44, 45]) mix(drums, t, kick(0.6))
-mix(fx, 45.2, sweep(400, 8000, 0.8, 0.5, 1.5, (x) => x * x))
+// The funeral for RmlUi: a bell over a drone and a slow heartbeat.
+mix(fx, CUES.bell, bell(45, 2.4, 0.9))
+mix(pads, 42, synth({ freq: hz(33), dur: 3.7, voices: 5, detune: 0.2, attack: 0.5, release: 0.05, cutoff: 300, cutoffEnd: 900, q: 1 }), 0.4)
+for (const t of [42, 43]) mix(drums, t, kick(0.6))
+// The build to the hottest tech: kicks, a quickening snare roll and a riser, a breath, then the second drop.
+for (let t = 44; t < 45.7; t += BEAT) {
+	mix(drums, t, kick(0.5 + 0.1 * (t - 44)))
+	kicks.push(t)
+}
+for (let t = 44, gap = BEAT / 2; t < 45.72; t += gap) {
+	if (t >= 45) gap = BEAT / 4
+	if (t >= 45.5) gap = BEAT / 8
+	mix(drums, t, snare(0.16 + 0.14 * (t - 44)))
+}
+mix(fx, 44, sweep(400, 8000, 1.75, 0.5, 1.5, (x) => x * x))
+mix(fx, 44, synth({ freq: hz(81), glideFrom: hz(57), glideTime: 1.7, dur: 1.72, voices: 3, detune: 0.3, attack: 0.8, release: 0.02, cutoff: 3000 }), 0.14)
 mix(fx, CUES.drop2, impact(1.1, 2))
+mix(fx, CUES.drop2, braam(33, 1.5, 0.4))
 mix(drums, CUES.drop2, crash(0.45))
 groove(46, 54, { arp: true })
 melody(46, PHRASE_A, 0.33, 12)
@@ -374,13 +386,16 @@ for (let t = 28.6; t < 31.6; t += 0.37) mix(fx, t, click(0.22), 1, noise() * 0.5
 mix(fx, CUES.viewClick - 0.4, click(0.6))
 mix(fx, CUES.disabled, impact(0.9, 1.1))
 mix(fx, CUES.disabled, click(0.9))
-mix(fx, CUES.openglStamp, impact(0.6, 0.9))
+for (const t of CUES.hypeWords) mix(fx, t, impact(0.5, 0.7))
+mix(fx, CUES.year, impact(0.6, 0.8))
+mix(fx, CUES.newBurst, chirp(900, 1600, 0.09, 0.3))
+mix(fx, CUES.sticker, impact(0.6, 0.9))
+mix(fx, CUES.sticker, click(0.9))
 CUES.reviewCards.forEach((t, k) => {
 	mix(fx, t - 0.25, sweep(500, 5000, 0.35, 0.3), 1, k % 2 ? 0.5 : -0.5)
 	mix(fx, t, impact(0.4, 0.6))
 })
-mix(fx, CUES.ding, bell(93, 1.4, 0.5))
-mix(fx, CUES.ding, bell(100, 1.2, 0.25))
+mix(fx, CUES.outNow, impact(0.5, 0.7))
 
 //--------------------------------------------------------------------------------
 // The narrator
@@ -396,7 +411,10 @@ async function loadWav(file) {
 	return samples
 }
 
-/** Trimmed, pitched down by resampling, then given a metallic edge. */
+/**
+ * Trimmed, pitched down by resampling, then given a metallic edge. The drive leaves a constant
+ * offset, which the reverb would multiply, so a 30 Hz high-pass ends the chain.
+ */
 function robot(samples) {
 	let first = 0, last = samples.length - 1
 	while (first < last && Math.abs(samples[first]) < 0.02) first++
@@ -405,6 +423,8 @@ function robot(samples) {
 	const n = Math.floor((last - first) / speed)
 	const out = new Float32Array(n + Math.round(0.05 * SR))
 	const comb = new Float32Array(Math.round(0.0062 * SR))
+	const keep = 1 - 2 * Math.PI * 30 / SR
+	let driven = 0, previous = 0
 	for (let i = 0; i < out.length; i++) {
 		const position = first + i * speed, index = Math.floor(position), frac = position - index
 		const dry = i < n ? (samples[index] ?? 0) * (1 - frac) + (samples[index + 1] ?? 0) * frac : 0
@@ -412,7 +432,9 @@ function robot(samples) {
 		const slot = i % comb.length
 		const echoed = dry + 0.55 * comb[slot]
 		comb[slot] = echoed
-		out[i] = Math.tanh(2.2 * (0.6 * dry + 0.3 * ring + 0.32 * echoed))
+		previous = driven
+		driven = Math.tanh(2.2 * (0.6 * dry + 0.3 * ring + 0.32 * echoed))
+		out[i] = driven - previous + keep * (out[i - 1] ?? 0)
 	}
 	return out
 }

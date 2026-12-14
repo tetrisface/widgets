@@ -47,8 +47,7 @@ function energyAt(t) {
 	if (t < 16) return 0
 	if (t < 41.8) return 1
 	if (t < 46) return lerp(1, 0.28, prog(t, 41.8, 42.4))
-	if (t < 59.3) return lerp(0.28, 1, prog(t, 46, 46.25))
-	return lerp(1, 0, prog(t, 59.3, 60))
+	return lerp(0.28, 1, prog(t, 46, 46.25))
 }
 
 function drawBackdrop(t) {
@@ -146,8 +145,9 @@ const HITS = [
 	{ t: CUES.drop, shake: 44, flash: 0.9 }, ...CUES.titleWords.slice(1).map((t) => ({ t, shake: 20, flash: 0.18 })),
 	{ t: CUES.stamp, shake: 14 }, ...CUES.modeClicks.map((t) => ({ t, shake: 10, flash: 0.12 })),
 	{ t: CUES.viewClick, shake: 26, flash: 0.4 }, { t: CUES.disabled, shake: 22, flash: 0.15 },
-	{ t: CUES.drop2, shake: 36, flash: 0.8 }, { t: CUES.openglStamp, shake: 14 },
-	...CUES.reviewCards.map((t) => ({ t, shake: 14, flash: 0.1 })), { t: CUES.finalHit, shake: 44, flash: 0.9 },
+	...CUES.hypeWords.map((t) => ({ t, shake: 16 })), { t: CUES.drop2, shake: 36, flash: 0.8 }, { t: CUES.year, shake: 18 },
+	{ t: CUES.sticker, shake: 14 }, ...CUES.reviewCards.map((t) => ({ t, shake: 14, flash: 0.1 })),
+	{ t: CUES.finalHit, shake: 44, flash: 0.9 }, { t: CUES.outNow, shake: 14 },
 ]
 
 function applyHits(t) {
@@ -161,10 +161,9 @@ function applyHits(t) {
 		y += amount * hash(frame, hit.t + 9)
 		if (hit.flash) flash = Math.max(flash, hit.flash * Math.exp(-age / 0.07))
 	}
-	const fade = 1 - prog(t, 59.3, 60) + prog(t, 60, 60.3)
-	put('shake', `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`, clamp(fade))
+	put('shake', `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`)
 	$('flash').style.opacity = flash.toFixed(3)
-	const open = prog(t, 16, 16.3) - prog(t, 41.7, 42.2) + prog(t, 46, 46.25) - prog(t, 59.6, 60)
+	const open = prog(t, 16, 16.3) - prog(t, 41.7, 42.2) + prog(t, 46, 46.25)
 	const bar = `${Math.round(132 * (1 - clamp(open)))}px`
 	$('barTop').style.height = bar
 	$('barBottom').style.height = bar
@@ -298,10 +297,10 @@ const WIDGET_KEYS = [
 	[36.5, 1105, 745, 1.15, 2, 4, 0, 1, 0],
 	[41.7, 1105, 745, 1.15, 2, 4, 0, 1, 0],
 	[42.1, 1105, 900, 1.05, 2, 4, 0, 0, 0],
-	[46.0, 960, 1500, 0.7, 34, 0, 0, 0, 0],
-	[46.75, 960, 590, 0.74, 4, 0, 0, 1, 0],
-	[48.85, 960, 590, 0.74, 4, 0, 0, 1, 0],
-	[49.4, 960, 560, 1.02, 0, 0, 0, 0.4, 9],
+	[47.55, 960, 1500, 0.7, 34, 0, 0, 0, 0],
+	[48.2, 960, 570, 0.74, 4, 0, 0, 1, 0],
+	[49.5, 960, 570, 0.74, 4, 0, 0, 1, 0],
+	[50.0, 960, 560, 1.02, 0, 0, 0, 0.4, 9],
 	[53.8, 960, 560, 1.02, 0, 0, 0, 0.4, 9],
 	[54.4, 1440, 610, 0.58, 5, -18, 1, 1, 0],
 	[59.9, 1440, 610, 0.6, 5, -18, 1, 1, 0],
@@ -310,7 +309,7 @@ const WIDGET_KEYS = [
 let replayer, drawn
 function widget(t, frame) {
 	const wrap = $('widgetWrap')
-	if (!frame || t < 19.7 || t >= 60) {
+	if (!frame || t < 19.7) {
 		wrap.style.display = 'none'
 		return
 	}
@@ -337,6 +336,8 @@ function widget(t, frame) {
 	const pointing = ['hover', 'modes', 'table'].includes(frame.shot) && frame.mouse[0] > 60
 	$('cursor').style.display = pointing ? 'block' : 'none'
 	$('cursor').style.transform = `translate(${frame.mouse[0] - 3}px, ${frame.mouse[1] - 2}px)`
+	// The legacy sticker stays on the widget once slapped on.
+	if (show('glSticker', t >= CUES.sticker)) slam('glSticker', t, CUES.sticker, { from: 3, extra: 'rotate(-7deg)' })
 
 	// The table's verdicts, pinned to Larry's and Gary's rows.
 	const rows = frame.rows
@@ -413,32 +414,51 @@ function callouts(t, frame) {
 }
 
 function rmlui(t) {
-	if (!show('rmlui', t >= 42 && t < 47.7, 'flex')) return
-	const fall = inCubic(prog(t, CUES.drop2, CUES.drop2 + 0.45))
+	if (!show('rmlui', within(t, 'rmlui', 0, 0.25), 'flex')) return
+	const fall = inCubic(prog(t, 44, 44.25))
 	const flicker = 0.85 + 0.15 * hash(Math.round(t * FPS), 21)
-	put('grave', `translateY(${lerp(420, 60, outCubic(prog(t, 42, 42.7)))}px) scale(${0.92 + 0.05 * prog(t, 42, 46)}) perspective(1400px) rotateX(${-82 * fall}deg)`, prog(t, 42, 42.4) * (1 - fall))
+	put('grave', `translateY(${lerp(420, 60, outCubic(prog(t, 42, 42.5)))}px) scale(${0.92 + 0.05 * prog(t, 42, 44)}) perspective(1400px) rotateX(${-82 * fall}deg)`, prog(t, 42, 42.3) * (1 - fall))
 	$('candles').style.opacity = flicker
 	slam('disabledStamp', t, CUES.disabled, { from: 3.2, extra: 'translateX(-50%) rotate(-11deg)' })
-	if (t >= CUES.drop2) $('disabledStamp').style.opacity = 1 - prog(t, CUES.drop2, CUES.drop2 + 0.2)
-	slam('back', t, CUES.drop2, { from: 2.2 })
-	if (t >= CUES.drop2) $('back').style.opacity = 1 - prog(t, 47.3, 47.7)
+	if (t >= 44) $('disabledStamp').style.opacity = 1 - prog(t, 44, 44.2)
 }
 
+/** The build-up: the words land on the beat, then tremble harder until the drop. */
+function hype(t) {
+	if (!show('hype', within(t, 'hype'), 'flex')) return
+	$('hypeKicker').style.opacity = prog(t, 44.2, 44.45)
+	const tremble = 9 * prog(t, 45.3, 46), frame = Math.round(t * FPS)
+	;['hypeA', 'hypeB'].forEach((id, k) => {
+		slam(id, t, CUES.hypeWords[k], { from: 3, extra: `translate(${tremble * hash(frame, k)}px, ${tremble * hash(frame, k + 5)}px)` })
+	})
+}
+
+// A sixteen-point starburst.
+$('glNew').style.clipPath = `polygon(${Array.from({ length: 32 }, (_, k) => {
+	const radius = k % 2 ? 40 : 50, angle = (k / 16) * Math.PI
+	return `${(50 + radius * Math.cos(angle)).toFixed(1)}% ${(50 + radius * Math.sin(angle)).toFixed(1)}%`
+}).join(', ')})`
+
+/** The reveal, then the widget's numbers; the sticker itself rides on the widget. */
 function opengl(t) {
-	if (!show('opengl', t >= 47.3 && t < 49)) return
-	$('opengl').style.opacity = 1 - prog(t, 48.8, 49)
+	if (!show('opengl', within(t, 'opengl'))) return
+	const leave = inCubic(prog(t, 47.6, 48))
+	put('glReveal', `scale(${1 + 1.6 * leave})`, 1 - leave)
+	slam('glWord', t, CUES.drop2, { from: 3.4, dur: 0.26 })
+	slam('glYear', t, CUES.year, { from: 3, extra: 'translateX(-50%) rotate(-6deg)' })
+	put('glNew', `rotate(14deg) scale(${outBack(prog(t, CUES.newBurst, CUES.newBurst + 0.2))})`, prog(t, CUES.newBurst, CUES.newBurst + 0.05))
+	$('chips').style.opacity = 1 - prog(t, 49.6, 49.9)
 	;[...$('chips').children].forEach((chip, k) => {
-		const at = 47.4 + k * 0.25
+		const at = 48.25 + k * 0.25
 		chip.style.transform = `scale(${outBack(prog(t, at, at + 0.2))})`
 		chip.style.opacity = prog(t, at, at + 0.05)
 	})
-	slam('openglStamp', t, CUES.openglStamp, { from: 3, extra: 'translateX(-50%) rotate(-4deg)' })
 }
 
 function reviews(t) {
 	if (!show('reviews', within(t, 'reviews'), 'flex')) return
 	$('reviews').style.opacity = 1 - prog(t, 53.75, 54)
-	$('reviewsHead').style.opacity = prog(t, 49, 49.35)
+	$('reviewsHead').style.opacity = prog(t, 50, 50.25)
 	const tilts = [-3, 2.5, -1.5]
 	CUES.reviewCards.forEach((cue, k) => {
 		// Earlier cards sink behind the newer ones.
@@ -456,30 +476,18 @@ function outro(t) {
 		line.style.transform = `translateX(${lerp(-320, 0, outExpo(prog(t, at, at + 0.4)))}px)`
 		line.style.opacity = prog(t, at, at + 0.06)
 	})
-	put('outNow', `scale(${outBack(prog(t, 55, 55.28)) * (1 + 0.035 * beatPulse(t))})`, prog(t, 55, 55.05))
+	// The badge lands as the narrator says it, and the rest follows.
+	const now = CUES.outNow
+	put('outNow', `scale(${outBack(prog(t, now, now + 0.28)) * (1 + 0.035 * beatPulse(t))})`, prog(t, now, now + 0.05))
 	;[...$('install').children].forEach((line, k) => {
-		line.style.opacity = prog(t, 55.8 + k * 0.45, 56.2 + k * 0.45)
+		line.style.opacity = prog(t, now + 0.5 + k * 0.45, now + 0.9 + k * 0.45)
 	})
-	$('credit').style.opacity = prog(t, 57, 57.5)
-}
-
-function stinger(t) {
-	if (!show('stinger', within(t, 'stinger'), 'flex')) return
-	$('stinger').style.opacity = prog(t, 60.2, 60.5) * (1 - prog(t, 66.6, 66.95))
-	const first = 'This trailer was made by a robot.', second = 'The robot is flexing.'
-	const typed = first.slice(0, Math.round(first.length * prog(t, 60.6, 62.9)))
-		+ (t >= 63.5 ? '\n' + second.slice(0, Math.round(second.length * prog(t, 63.5, 65.5))) : '')
-	$('stingerText').textContent = typed
-	const flex = Math.sin((t - 63.9) * 9) * 20 * prog(t, 63.9, 64.2) * (1 - prog(t, 65.7, 66))
-	const ding = 1 + 0.3 * Math.exp(-Math.abs(t - CUES.ding) / 0.1)
-	put('stingerArm', `scale(${outBack(prog(t, 63.5, 63.85)) * ding}) rotate(${flex}deg)`, prog(t, 63.5, 63.6))
-	$('stingerArm').style.filter = `drop-shadow(0 0 ${20 + 60 * (ding - 1) / 0.3}px rgba(77,240,200,0.8))`
-	$('finePrint').style.opacity = prog(t, 64.8, 65.4)
+	$('credit').style.opacity = prog(t, now + 1.5, now + 2)
 }
 
 let voice = VOICE
 function caption(t) {
-	const line = voice.find((entry) => entry.caption && t >= entry.t - 0.05 && t < (entry.end ?? entry.t + 2.5) + 0.3)
+	const line = voice.findLast((entry) => entry.caption && t >= entry.t - 0.05 && t < (entry.end ?? entry.t + 2.5) + 0.3)
 	const node = $('caption')
 	node.style.display = line ? 'block' : 'none'
 	if (line) node.textContent = line.caption
@@ -502,10 +510,10 @@ window.renderAt = async (t, frame) => {
 	widget(t, frame)
 	callouts(t, frame)
 	rmlui(t)
+	hype(t)
 	opengl(t)
 	reviews(t)
 	outro(t)
-	stinger(t)
 	caption(poster ? -1 : t)
 	await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
 	return true

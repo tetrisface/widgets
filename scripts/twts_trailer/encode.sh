@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/build"
 ffmpeg -hide_banner -loglevel error -y -i picture.mkv -i audio.wav -c:v libx264 -preset slow -crf 17 -pix_fmt yuv420p \
 	-c:a aac -b:a 192k -movflags +faststart -shortest twts_trailer_1080p.mp4
-VIDEO_KBPS=${1:-1085}
+VIDEO_KBPS=${1:-1185}
 ffmpeg -hide_banner -loglevel error -y -i picture.mkv -vf "scale=1280:720:flags=lanczos" -c:v libx264 -preset veryslow -b:v ${VIDEO_KBPS}k \
 	-pix_fmt yuv420p -pass 1 -passlogfile pass -an -f null -
 ffmpeg -hide_banner -loglevel error -y -i picture.mkv -i audio.wav -vf "scale=1280:720:flags=lanczos" -c:v libx264 -preset veryslow -b:v ${VIDEO_KBPS}k \

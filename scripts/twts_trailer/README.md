@@ -1,6 +1,6 @@
 # Time Weighted Team Stats: launch trailer
 
-A 67 second trailer built from code: `bash build.sh` writes `build/twts_trailer_discord.mp4`
+A 60 second trailer built from code: `bash build.sh` writes `build/twts_trailer_discord.mp4`
 (720p, under Discord's 10 MB limit) and `build/twts_trailer_1080p.mp4`.
 
 ```mermaid

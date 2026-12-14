@@ -1,9 +1,9 @@
 // The trailer's clock, shared by the audio (audio.mjs) and the picture (trailer.js). Music runs
 // at 120 BPM: a beat is 0.5 s, a bar 2 s, and the scenes cut on bars.
 export const FPS = 30
-export const DURATION = 67
+export const DURATION = 60
 // The first frames flash the finished title shot: Discord takes a video's first frame as its thumbnail.
-export const POSTER = { until: 0.1, shows: 57.6 }
+export const POSTER = { until: 0.1, shows: 59 }
 
 /** Scenes as [start, end) in seconds. */
 export const SCENES = {
@@ -17,10 +17,11 @@ export const SCENES = {
 	hover: [28, 32],
 	modes: [32, 36],
 	table: [36, 42],
-	rmlui: [42, 49],
-	reviews: [49, 54],
+	rmlui: [42, 44],
+	hype: [44, 46],
+	opengl: [46, 50],
+	reviews: [50, 54],
 	outro: [54, 60],
-	stinger: [60, 67],
 }
 
 /** The narrator: wav name in build/tts, when it starts, and the caption shown with it. */
@@ -42,10 +43,12 @@ export const VOICE = [
 	{ id: 'modes', t: 32.3, caption: 'Three graph modes.' },
 	{ id: 'table', t: 36.2, caption: 'And the table… tells the truth.' },
 	{ id: 'sorry', t: 39.6, caption: 'Sorry, Larry.' },
-	{ id: 'old', t: 42.05, caption: 'The old one ran on RmlUi. It got disabled.' },
-	{ id: 'opengl', t: 46.7, caption: 'This one is plain OpenGL.' },
-	{ id: 'outnow', t: 54.4, caption: 'Time Weighted Team Stats. Out now.' },
-	{ id: 'robot', t: 60.5 },
+	{ id: 'old', t: 42.05, caption: 'The old one got disabled.' },
+	{ id: 'hot', t: 43.95, caption: 'Rebuilt with the hottest graphics tech…' },
+	{ id: 'year', t: 46.1, caption: '…of 1992.' },
+	{ id: 'sticker', t: 48.1, caption: 'OpenGL compatible.' },
+	{ id: 'outtitle', t: 54.14, caption: 'Time Weighted Team Stats.' },
+	{ id: 'outnow', t: 56, caption: 'Out now.' },
 ]
 
 /** Moments the picture and the sound effects share. */
@@ -60,13 +63,16 @@ export const CUES = {
 	modeClicks: [33, 34, 35],
 	viewClick: 39,
 	sparkle: 40.4,
-	bells: [42, 44],
-	disabled: 45,
+	bell: 42,
+	disabled: 43,
+	hypeWords: [44.5, 45],
 	drop2: 46,
-	openglStamp: 48,
-	reviewCards: [49.5, 51, 52.5],
+	year: 46.5,
+	newBurst: 47,
+	sticker: 48.5,
+	reviewCards: [50.2, 51.3, 52.4],
 	finalHit: 54,
-	ding: 66.05,
+	outNow: 56,
 }
 
 /** The widget shot and frame showing at `t`, or null: recorded by director.lua at 30 fps. */
@@ -77,6 +83,6 @@ export function widgetShot(t) {
 	for (const [shot, from, to] of shots) {
 		if (t >= from && t < to) return { shot, frame: Math.min(Math.round((t - from) * FPS), Math.round((to - from) * FPS) - 1) }
 	}
-	if (t >= 46 && t < 60) return { shot: 'hero', frame: 0 }
+	if (t >= 47.5) return { shot: 'hero', frame: 0 }
 	return null
 }
