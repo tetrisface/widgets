@@ -706,4 +706,38 @@ test('Ctrl+W with only muted hints unmutes them and goes to the most urgent', fu
   end)
 end)
 
+test('with orders allowed, a best family without a hole gets one building suggested, never ordered', function()
+  UnitDefs[7] = unitDef({name = 'corafus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
+  UnitDefs[8] = unitDef({name = 'armafus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
+  UnitDefs[10] = unitDef({buildOptions = {8}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
+  initialize({110, 701}, {[110] = 10, [701] = 7})
+  state.teamUnitsByDefs = {701}
+  state.health = {[701] = {health = 100, maxHealth = 100, build = 1}}
+  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}}
+  state.openSpots = {['1048,1000'] = true}
+  state.selectedUnits = {}
+  api.refreshSelectedUnits()
+  state.lastOrder = nil
+  assertFalse(widget:KeyPress(KEY_W, CTRL, false), 'nothing suggested: Ctrl+W is left to other binds')
+
+  api.placeForNeeds(100, {power = 0, energy = 0.95, mMM = 0})
+  assertEqual(state.lastOrder, nil, 'nothing is ordered')
+  local list = api.hints():list()
+  assertEqual(#list, 1, 'one suggestion')
+  assertEqual(list[1].kind .. ',' .. #list[1].spots, 'place,1', 'to place one building')
+  assertEqual(list[1].unitDefID, 8, 'the builder\'s version')
+  assertEqual(list[1].x .. ',' .. list[1].z, '1048,1000', 'touching the lone one')
+
+  assertTrue(widget:KeyPress(KEY_W, CTRL, false), 'Ctrl+W is taken while it shows')
+  assertEqual(table.concat(state.selectedUnits, ','), '110', 'its builder selected')
+  widget:CommandNotify(-7, {2000, 0, 2000, 0}, {})
+  assertEqual(#api.hints():list(), 0, 'the other faction\'s version ordered anywhere takes it up')
+  widget:KeyPress(KEY_E, CTRL, false)
+  assertFalse(widget:KeyPress(KEY_W, CTRL, false), 'and Ctrl+W is free again')
+
+  state.lastOrder = nil
+  resetScenario()
+  UnitDefs[7], UnitDefs[8], UnitDefs[10] = nil, nil, nil
+end)
+
 fake.run('eco_cons_hint')

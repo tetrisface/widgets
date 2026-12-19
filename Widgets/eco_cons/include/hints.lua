@@ -2,6 +2,7 @@
 -- Hint mode: what eco cons would have ordered, kept as at most one hint per eco need for the player
 -- to act on. It takes the place of the orders object (same methods), so batch assignment and
 -- placement keep deciding while nothing is ordered. The per-builder moves are not hinted.
+-- In every mode it also holds placement's suggestions: buildings eco cons never orders itself.
 
 local function sibling(name)
   return include('Widgets/eco_cons/include/' .. name .. '.lua')
@@ -127,6 +128,33 @@ end
 
 -- A placement round: the builder, the building and its spots {x, y, z, facing}.
 function Hints:place(ecoType, builderId, unitDefID, _unitName, spots)
+  self:offerPlace(ecoType, builderId, unitDefID, spots, false)
+end
+
+-- One building the player places, at its spot or anywhere else: the best family has no hole left.
+function Hints:suggest(ecoType, builderId, unitDefID, _unitName, spots)
+  self:offerPlace(ecoType, builderId, unitDefID, spots, true)
+end
+
+-- The player ordered a building of the def: a suggestion of its family is taken up, wherever it goes
+-- and whichever faction's version it is.
+function Hints:onBuildOrder(unitDefID)
+  local unitDefs = self.context.unitDefs
+  local ordered = unitDefs[unitDefID]
+  if not ordered then
+    return
+  end
+  local family = Defs.familyKey(ordered.name)
+  for ecoType, hint in pairs(self.byType) do
+    if hint.isSuggestion and Defs.familyKey(unitDefs[hint.unitDefID].name) == family then
+      self.byType[ecoType] = nil
+      self:changed()
+    end
+  end
+  self:sort()
+end
+
+function Hints:offerPlace(ecoType, builderId, unitDefID, spots, isSuggestion)
   local current = self.byType[ecoType]
   if current and current.held then
     return
@@ -134,7 +162,8 @@ function Hints:place(ecoType, builderId, unitDefID, _unitName, spots)
   local first = spots[1]
   local frame = self.engine.GetGameFrame()
   local isSameRound = current and current.kind == 'place' and current.unitDefID == unitDefID and
-    current.builderIds[1] == builderId and current.x == first.x and current.z == first.z
+    current.isSuggestion == isSuggestion and current.builderIds[1] == builderId and
+    current.x == first.x and current.z == first.z
   if isSameRound then
     current.offeredFrame = frame
     if #current.spots ~= #spots then
@@ -146,6 +175,7 @@ function Hints:place(ecoType, builderId, unitDefID, _unitName, spots)
   self.byType[ecoType] = {
     ecoType = ecoType,
     kind = 'place',
+    isSuggestion = isSuggestion,
     builderIds = {builderId},
     unitDefID = unitDefID,
     label = self:labelOf(unitDefID),

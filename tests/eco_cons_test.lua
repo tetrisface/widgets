@@ -393,26 +393,44 @@ end)
 -- an energy need high enough to place, and no other
 local STARVED_ENERGY = {power = 0, energy = 0.95, mMM = 0}
 
-test('the family the player invested most in is extended, not the most numerous', function()
+test('energy and build power rank by output per metal-valued cost, converters by conversion rate', function()
+  local wind = unitDef({windGenerator = 25, metalCost = 40, energyCost = 175})
+  assertNear(Defs.efficiency(wind, 'energy', {tidal = 0, windMin = 5, windMax = 30}), 15 / 42.625, 1e-9, 'the map\'s average wind, capped by the turbine, per metal plus 0.015 per energy')
+  local nano = unitDef({buildSpeed = 200, metalCost = 200, energyCost = 2000})
+  assertNear(Defs.efficiency(nano, 'power', Game), 200 / 230, 1e-9, 'build power likewise')
+  local t1 = unitDef({metalCost = 1, energyCost = 1150, customParams = {energyconv_capacity = '70', energyconv_efficiency = '0.01429'}})
+  local t2 = unitDef({metalCost = 380, energyCost = 21000, customParams = {energyconv_capacity = '600', energyconv_efficiency = '0.01724'}})
+  assertTrue(Defs.efficiency(t2, 'mMM', Game) > Defs.efficiency(t1, 'mMM', Game), 'the T2 converter makes more metal per energy, though it costs more')
+end)
+
+test('the most efficient family owned is extended, however much more went into another', function()
   UnitDefs[7] = unitDef({name = 'corfus', energyMake = 1000, canMove = false, cost = 4000, xsize = 6, zsize = 6})
   UnitDefs[8] = unitDef({name = 'armfus', energyMake = 1000, canMove = false, cost = 4000, xsize = 6, zsize = 6})
-  UnitDefs[12] = unitDef({name = 'armwin', energyMake = 10, canMove = false, cost = 40})
+  UnitDefs[12] = unitDef({name = 'armwin', energyMake = 10, canMove = false, cost = 40000})
   UnitDefs[10] = unitDef({buildOptions = {8, 12}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
-  initialize({110}, {[110] = 10, [701] = 7, [702] = 7, [721] = 12, [722] = 12, [723] = 12})
-  state.teamUnitsByDefs = {701, 702, 721, 722, 723}
-  state.health = {}
-  for _, unitID in ipairs(state.teamUnitsByDefs) do
-    state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+  local function setUp()
+    initialize({110}, {[110] = 10, [701] = 7, [702] = 7, [721] = 12, [722] = 12, [723] = 12})
+    state.teamUnitsByDefs = {701, 702, 721, 722, 723}
+    state.health = {}
+    for _, unitID in ipairs(state.teamUnitsByDefs) do
+      state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+    end
+    -- each cluster has one hole
+    state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}, [721] = {100, 0, 0}, [722] = {164, 0, 0}, [723] = {196, 0, 0}}
+    state.openSpots = {['1048,1000'] = true, ['132,0'] = true}
+    state.selectedUnits = {}
+    api.refreshSelectedUnits()
+    state.lastOrder = nil
   end
-  -- each cluster has one hole
-  state.positions = {[110] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}, [721] = {100, 0, 0}, [722] = {164, 0, 0}, [723] = {196, 0, 0}}
-  state.openSpots = {['1048,1000'] = true, ['132,0'] = true}
-  state.selectedUnits = {}
-  api.refreshSelectedUnits()
-  state.lastOrder = nil
 
+  setUp()
   api.placeForNeeds(100, STARVED_ENERGY)
-  assertEqual(state.lastOrder and state.lastOrder.params[2], -8, 'two fusions outweigh three wind turbines')
+  assertEqual(state.lastOrder and state.lastOrder.params[2], -8, 'two fusions beat three wind turbines worth far more')
+
+  UnitDefs[12].energyMake = 100000
+  setUp()
+  api.placeForNeeds(100, STARVED_ENERGY)
+  assertEqual(state.lastOrder and state.lastOrder.params[2], -12, 'wind turbines that make more per cost win')
 
   state.lastOrder = nil
   state.openSpots = nil
@@ -647,7 +665,14 @@ test('only holes inside a cluster are filled, never by a lone building of the ty
   WG.eco_cons.setDecisionSink(function(kind) emitted[kind] = true end)
   api.placeForNeeds(100, STARVED_ENERGY)
   assertEqual(state.lastOrder, nil, 'the only open spot is by the lone one: nothing placed')
-  assertTrue(emitted.noplace_spot == true, 'and the log says no spot was found')
+  assertTrue(emitted.suggest == true, 'it is suggested to the player instead')
+  assertEqual(api.hints():list()[1].x .. ',' .. api.hints():list()[1].z, '4048,1000', 'by the lone one')
+
+  emitted = {}
+  setUp({})
+  WG.eco_cons.setDecisionSink(function(kind) emitted[kind] = true end)
+  api.placeForNeeds(100, STARVED_ENERGY)
+  assertTrue(emitted.noplace_spot == true, 'with no open spot anywhere, the log says so')
 
   WG.eco_cons.setDecisionSink(nil)
   state.openSpots = nil

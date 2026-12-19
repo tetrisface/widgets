@@ -1,6 +1,7 @@
 -- luacheck: globals pcall setmetatable tostring
--- Placement: when a need has nothing to assist, extend the player's own cluster of that type with
--- more buildings, directly adjacent to existing ones, in the builder's own version.
+-- Placement: when a need has nothing to assist, fill the holes in the player's clusters of the most
+-- efficient family of that type, in the builder's own version. With no hole left, one building
+-- next to the family is only suggested: where the layout grows is the player's call.
 
 local function sibling(name)
   return include('Widgets/eco_cons/include/' .. name .. '.lua')
@@ -26,7 +27,8 @@ local Placement = {}
 Placement.__index = Placement
 
 -- engine: Spring. context: {teamId, unitDefs, game, defs (Defs.build), roster, orders,
--- report(kind, builderId), isSelected(unitId), allowOrder(builderId, frame), echo(message)}.
+-- suggest(ecoType, builderId, unitDefID, unitName, spots), report(kind, builderId),
+-- isSelected(unitId), allowOrder(builderId, frame), echo(message)}.
 function Placement.new(engine, context)
   return setmetatable({
     engine = engine,
@@ -94,19 +96,22 @@ function Placement:batchSize(ecoType, unitDef, eco, drains)
   return math.max(1, math.min(PLACE_BATCH_MAX, affordable, math.ceil(shortfall / perBuilding)))
 end
 
--- The family the player has put the most resources into (units x cost). Counting units alone
--- would keep extending whatever was spammed early, long after the player moved up a tier.
-function Placement:dominantFamily(ecoType)
+-- The most efficient family the player owns, a frame counting as owned: nothing less efficient is
+-- extended once something better is built, so the base fills with the best eco there is, not
+-- with what was spammed early. What was put into a family (units x cost) only breaks a tie.
+function Placement:bestFamily(ecoType)
   local defs, unitDefs = self.context.defs, self.context.unitDefs
-  local best, bestInvestment = nil, 0
+  local best, bestEfficiency, bestInvestment = nil, 0, 0
   for family, familyType in pairs(defs.familyEcoType) do
     if familyType == ecoType then
       local investment = 0
       for _, unitDefID in ipairs(defs.familyDefIds[family]) do
         investment = investment + (self.engine.GetTeamUnitDefCount(self.context.teamId, unitDefID) or 0) * Defs.unitCost(unitDefs[unitDefID])
       end
-      if investment > bestInvestment then
-        best, bestInvestment = family, investment
+      local efficiency = defs.familyEfficiency[family]
+      local isBetter = efficiency > bestEfficiency or (efficiency == bestEfficiency and investment > bestInvestment)
+      if investment > 0 and (not best or isBetter) then
+        best, bestEfficiency, bestInvestment = family, efficiency, investment
       end
     end
   end
@@ -303,11 +308,11 @@ local function overlapsAny(footprints, x, z, halfX, halfZ)
   return false
 end
 
--- Up to `count` open spots inside the cluster's outline (the rectangle its members span) as
--- {x, y, z, facing, halfX, halfZ}, each touching a member or a spot chosen before it, none
--- overlapping another or a queued building. Holes are filled; the outline is the player's and is
--- never extended. Members are tried nearest the cluster's middle first.
-function Placement:openAdjacentSpots(unitDefID, cluster, count, queued)
+-- Up to `count` open spots as {x, y, z, facing, halfX, halfZ}, each touching a member or a spot
+-- chosen before it, none overlapping another or a queued building. With keepOutline only holes
+-- inside the cluster's outline (the rectangle its members span) count: that outline is the
+-- player's and orders never extend it. Members are tried nearest the cluster's middle first.
+function Placement:openAdjacentSpots(unitDefID, cluster, count, queued, keepOutline)
   local engine = self.engine
   local innermostFirst = {}
   local occupied = {}
@@ -329,7 +334,7 @@ function Placement:openAdjacentSpots(unitDefID, cluster, count, queued)
     for _, position in ipairs(Placement.adjacentPositions(aroundX, aroundZ, aroundHalfX, aroundHalfZ, halfX, halfZ)) do
       local x, z = position[1], position[2]
       -- a member's centre: inside a packed cluster, the test below would only say taken
-      local isFree = #spots < count and isInsideOutline(x, z, halfX, halfZ) and
+      local isFree = #spots < count and (not keepOutline or isInsideOutline(x, z, halfX, halfZ)) and
         not occupied[footprintKey(x, z)] and not overlapsAny(spots, x, z, halfX, halfZ)
       if isFree then
         local y = engine.GetGroundHeight(x, z)
@@ -350,7 +355,7 @@ function Placement:openAdjacentSpots(unitDefID, cluster, count, queued)
     local anchor = innermostFirst[i].anchor
     takeOpenSpotsAround(anchor.x, anchor.z, anchor.halfX, anchor.halfZ, anchor.facing)
   end
-  -- still short: continue from the spots chosen so far, still inside the outline
+  -- still short: continue from the spots chosen so far
   local grownFrom = 1
   while #spots < count and grownFrom <= #spots do
     local spot = spots[grownFrom]
@@ -362,7 +367,7 @@ end
 
 function Placement:placeOne(ecoType, frame, eco, pass)
   local report = self.context.report
-  local family = self:dominantFamily(ecoType)
+  local family = self:bestFamily(ecoType)
   if not family then return report('noplace_family') end
   local anchors = self:standingAnchors(family)
   if #anchors == 0 then return report('noplace_anchor') end
@@ -376,17 +381,30 @@ function Placement:placeOne(ecoType, frame, eco, pass)
   end
   -- read the queues only now that a builder is found: it is the costly part of a round
   local queued = self:queuedFootprints()
+  local clusters = Placement.clusters(self:withQueuedAnchors(anchors, family, queued))
   local spots = {}
-  for _, cluster in ipairs(Placement.clusters(self:withQueuedAnchors(anchors, family, queued))) do
+  for _, cluster in ipairs(clusters) do
     -- a lone building's outline is itself: nothing to fill, and its spacing is kept
     if #spots == 0 and #cluster.members > 1 then
-      spots = self:openAdjacentSpots(unitDefID, cluster, wanted, queued)
+      spots = self:openAdjacentSpots(unitDefID, cluster, wanted, queued, true)
+    end
+  end
+  local isSuggestion = #spots == 0
+  -- no hole left: one building touching the family, for the player to place there or elsewhere
+  for _, cluster in ipairs(clusters) do
+    if #spots == 0 then
+      spots = self:openAdjacentSpots(unitDefID, cluster, 1, queued, false)
     end
   end
   if #spots == 0 then return report('noplace_spot') end
-  if #spots < wanted then report('short_of_spots') end
 
-  self.context.orders:place(ecoType, builderId, unitDefID, unitDef.name, spots)
+  if isSuggestion then
+    report('suggest')
+    self.context.suggest(ecoType, builderId, unitDefID, unitDef.name, spots)
+  else
+    if #spots < wanted then report('short_of_spots') end
+    self.context.orders:place(ecoType, builderId, unitDefID, unitDef.name, spots)
+  end
   self.lastFrame[ecoType] = frame
   self.pending[ecoType] = {builderId = builderId, unitDefID = unitDefID}
 end

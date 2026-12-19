@@ -325,8 +325,9 @@ local function runPass(frame)
   if frame % BATCH_ORDER_INTERVAL == 0 then
     batchOrder(frame)
   end
+  -- in either mode: placement's suggestions are hints too
+  hints:refresh(eco.need)
   if isHintMode() then
-    hints:refresh(eco.need)
     queues:endPass()
     return
   end
@@ -371,6 +372,7 @@ local function applyMode()
     defs = defs,
     roster = roster,
     orders = orders,
+    suggest = function(...) hints:suggest(...) end,
     report = emitDecision,
     isSelected = function(unitId) return selectedUnits[unitId] == true end,
     allowOrder = allowOrder,
@@ -557,7 +559,7 @@ function widget:KeyPress(key, mods, _isRepeat)
     Spring.Echo('eco cons responsiveness: ' .. responsivenessSpeed .. 'x')
     return true
   end
-  if not isHintMode() or not mods['ctrl'] or mods['alt'] then
+  if not mods['ctrl'] or mods['alt'] then
     return false
   end
   if key == keyGo then
@@ -614,14 +616,14 @@ function widget:ViewResize(viewSizeX, viewSizeY)
 end
 
 function widget:IsAbove(x, y)
-  return isHintMode() and Panel.hit(panelButtons(), x, y) ~= nil
+  return #hints:list() > 0 and Panel.hit(panelButtons(), x, y) ~= nil
 end
 
 -- A click on a button is the button's, even when its hint turns out to be over.
 -- Left-click goes to the button's hint, right-click mutes it. A click on a button is the button's,
 -- even when its hint turns out to be over.
 function widget:MousePress(x, y, button)
-  if (button ~= LEFT_BUTTON and button ~= RIGHT_BUTTON) or not isHintMode() then
+  if (button ~= LEFT_BUTTON and button ~= RIGHT_BUTTON) or #hints:list() == 0 then
     return false
   end
   local hint = Panel.hit(panelButtons(), x, y)
@@ -639,14 +641,18 @@ function widget:MousePress(x, y, button)
   return true
 end
 
--- Any order the player gives counts as acting on the hint gone to.
-function widget:CommandNotify()
+-- Any order the player gives counts as acting on the hint gone to; a build order takes up a
+-- suggestion of its family.
+function widget:CommandNotify(cmdID)
   hasOrderedSinceGo = true
+  if cmdID < 0 then
+    hints:onBuildOrder(-cmdID)
+  end
   return false
 end
 
 function widget:DrawScreen()
-  if isHintMode() and #hints:list() > 0 then
+  if #hints:list() > 0 then
     Panel.draw(gl, GL, panelButtons(), panel.seconds, panel.font, panel.fontSize)
   end
 end
@@ -656,7 +662,7 @@ local function footprintOf(unitDefID, facing)
 end
 
 function widget:DrawWorld()
-  if isHintMode() then
+  if #hints:list() > 0 then
     Panel.drawSpots(gl, GL, hints:list(), footprintOf, Spring.GetGroundHeight)
   end
 end

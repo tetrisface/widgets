@@ -42,6 +42,21 @@ function Defs.energyMake(unitDef, game)
   return total
 end
 
+-- metal one energy is worth: gui_build_cost_recovery's average conversion rate
+local METAL_PER_ENERGY = 0.015
+
+-- What one building of the def gives for what it costs, comparable only within an eco type: energy
+-- and build power per metal-valued cost, converters metal per energy. A converter's real price is the
+-- energy it eats, so ranking it by its own cost would put the cheap, wasteful ones first.
+function Defs.efficiency(unitDef, ecoType, game)
+  if ecoType == 'mMM' then
+    return Defs.metalMakingEfficiency(unitDef)
+  end
+  local output = ecoType == 'energy' and Defs.energyMake(unitDef, game) or (unitDef.buildSpeed or 0)
+  local metalValue = (unitDef.metalCost or 0) + (unitDef.energyCost or 0) * METAL_PER_ENERGY
+  return Numbers.safeDivide(output, metalValue, 0)
+end
+
 -- armfus, corfus and legfus_scav are one family: the same building in another faction's or the
 -- scavengers' version. Anchors are matched by family; the builder places its own version.
 function Defs.familyKey(unitName)
@@ -129,6 +144,7 @@ function Defs.build(unitDefs, game)
     upgradableTo = {},                             -- tech 2 extractors and geothermals
     familyDefIds = {},          -- family -> {unitDefID...}: a building in every faction's and the scavengers' version
     familyEcoType = {},         -- family -> eco type
+    familyEfficiency = {},      -- family -> Defs.efficiency of its best version
     placeableByBuilderDef = {}  -- mobile builder unitDefID -> family -> the unitDefID it builds for that family
   }
 
@@ -153,6 +169,7 @@ function Defs.build(unitDefs, game)
         defs.familyDefIds[family] = defs.familyDefIds[family] or {}
         table.insert(defs.familyDefIds[family], unitDefID)
         defs.familyEcoType[family] = ecoType
+        defs.familyEfficiency[family] = math.max(defs.familyEfficiency[family] or 0, Defs.efficiency(unitDef, ecoType, game))
       end
     end
   end

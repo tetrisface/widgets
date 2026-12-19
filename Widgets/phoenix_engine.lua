@@ -343,6 +343,9 @@ local NANO_CACHE_UPDATE_INTERVAL = 90
 local RECLAIM_RETRY_DELAY = 150
 local MAX_RECLAIM_RETRIES = 200
 local MAX_CONCURRENT_RECLAIMS = 2
+local BUILD_ORDER_RECHECK_DELAY = 90 -- frames a clear position waits for its nanoframe before the builders' queues are read again
+local GIVE_UP_DELAY = 150 -- frames a build may stay blocked with nothing that Phoenix can reclaim
+local BUILD_POS_TOLERANCE = 8 -- half a build grid step: the engine may snap a build position
 local COMPLETION_CHECK_ANY_UNIT = true -- false = match exact unitDefID, true = any completed friendly unit (needed for units that morph/split on completion like legmohocon)
 
 -- States
@@ -350,6 +353,7 @@ local COMPLETION_CHECK_ANY_UNIT = true -- false = match exact unitDefID, true = 
 local AUTO_REPLACE_ENABLED, builderPipelines, buildOrderCounter = {}, {}, 0
 local nanoCache = {turrets = {}, lastUpdate = 0, needsUpdate = true}
 local visualIndicators = {}
+local givenBuildOrders = {} -- build orders given in the current pass: they reach the queues some frames later
 local ALT = {'alt'}
 local CMD_CACHE = {0, CMD_RECLAIM, CMD_OPT_SHIFT, 0}
 local F14_MODIFIER_ACTIVE = false
@@ -545,7 +549,7 @@ local function clearAllVisualIndicators(builderID)
 	visualIndicators[builderID] = nil
 end
 
-local function findBlockersAtPosition(x, z, xsize, zsize, facing, builderID, placedUnitDefID)
+local function findBlockersAtPosition(x, z, xsize, zsize, facing, builderID, placedUnitDefID, modifierActive)
 	local blockers = {}
 	local areaX, areaZ =
 		(facing == 1 or facing == 3) and zsize * 4 or xsize * 4,
@@ -561,7 +565,7 @@ local function findBlockersAtPosition(x, z, xsize, zsize, facing, builderID, pla
 		if GetUnitTeam(uid) == GetMyTeamID() then
 			local unitDefID = GetUnitDefID(uid)
 
-			if canReplaceUnit(unitDefID, placedUnitDefID, mode, F14_MODIFIER_ACTIVE) then
+			if canReplaceUnit(unitDefID, placedUnitDefID, mode, modifierActive) then
 				local ux, _, uz = GetUnitPosition(uid)
 				if ux then
 					-- Check actual footprint overlap using existing unit's size and facing
@@ -645,11 +649,14 @@ local function giveReclaimOrdersFromNanos(targetUnitIDs)
 			excludeSet[pairedID] = true
 		end
 	end
+	local reclaimerCount = 0
 	for _, targetUnitID in ipairs(targetUnitIDs) do
 		local unitIDs = nanosNearUnit(targetUnitID, excludeSet)
+		reclaimerCount = reclaimerCount + #unitIDs
 		CMD_CACHE[4] = targetUnitID
 		GiveOrderToUnitArray(unitIDs, CMD_INSERT, CMD_CACHE, ALT)
 	end
+	return reclaimerCount
 end
 
 local function checkUnits(update)
@@ -735,7 +742,55 @@ local function getAliveBuilders(builders)
 	return alive
 end
 
+-- The placed building standing on its position, finished or not
+local function findPlacedUnit(build)
+	local x, z = build.params[1], build.params[3]
+	local unitIDs =
+		GetUnitsInRectangle(
+		x - BUILD_POS_TOLERANCE,
+		z - BUILD_POS_TOLERANCE,
+		x + BUILD_POS_TOLERANCE,
+		z + BUILD_POS_TOLERANCE,
+		GetMyTeamID()
+	)
+	for _, uid in ipairs(unitIDs) do
+		if GetUnitDefID(uid) == -build.cmdID then
+			return uid
+		end
+	end
+end
+
+local function hasBuildOrder(builderID, build)
+	for _, command in ipairs(Spring.GetUnitCommands(builderID, -1) or {}) do
+		if
+			command.id == build.cmdID and math.abs(command.params[1] - build.params[1]) <= BUILD_POS_TOLERANCE and
+				math.abs(command.params[3] - build.params[3]) <= BUILD_POS_TOLERANCE
+		 then
+			return true
+		end
+	end
+	return false
+end
+
+-- Gives the build order to the builders that do not have it and tells whether a builder is alive.
+-- The engine cancels a queued build order that is given a second time (the shift-click toggle),
+-- so a builder whose queue holds the order must not get it again.
+local function giveBuildOrder(build)
+	local aliveBuilders = getAliveBuilders(build.builders)
+	local builders = {}
+	for _, builderID in ipairs(aliveBuilders) do
+		local key = builderID .. ':' .. build.cmdID .. ':' .. build.params[1] .. ':' .. build.params[3]
+		if not givenBuildOrders[key] and not hasBuildOrder(builderID, build) then
+			givenBuildOrders[key] = true
+			builders[#builders + 1] = builderID
+		end
+	end
+	GiveOrderToUnitArray(builders, build.cmdID, build.params, {'shift'})
+	return #aliveBuilders > 0
+end
+
 local function clearPipelineOrder(pipeline, order)
+	pipeline.buildingsUnderConstruction[order] = nil
 	pipeline.reclaimStarted[order] = nil
 	pipeline.reclaimRetries[order] = nil
 	pipeline.lastReclaimAttempt[order] = nil
@@ -769,6 +824,66 @@ local function cleanupPipelineForBuilder(builderID)
 	builderPipelines[builderID] = nil
 end
 
+-- Moves one build a step forward and tells whether it leaves the pipeline. Each pass reads the
+-- state of the build from the world, so a build cannot wait on a state that the world has left.
+local function advanceBuild(pipeline, builderID, p, isReclaimEligible, currentFrame)
+	local bx, bz = p.params[1], p.params[3]
+	local buildingDefIDBeingPlaced = -p.cmdID
+
+	-- Check construction state BEFORE reclaim to avoid reclaiming our own completed buildings
+	local constructionInfo = pipeline.buildingsUnderConstruction[p.order]
+	if constructionInfo and isBuildComplete(constructionInfo) then
+		return true
+	end
+
+	if Spring.TestBuildOrder(buildingDefIDBeingPlaced, bx, p.params[2], bz, p.facing) ~= 0 then
+		-- Clear ground: the builders get the build order. While no nanoframe stands, a builder
+		-- that lost the order gets it again (a destroyed nanoframe ends the order of its builders).
+		if constructionInfo and currentFrame - constructionInfo.startFrame <= BUILD_ORDER_RECHECK_DELAY then
+			return false
+		end
+		pipeline.buildingsUnderConstruction[p.order] = {
+			position = {bx, bz},
+			footprint = {p.xsize * 4, p.zsize * 4},
+			unitDefID = buildingDefIDBeingPlaced,
+			startFrame = currentFrame
+		}
+		return not giveBuildOrder(p)
+	end
+
+	-- Blocked: only the builds at the front of the queue reclaim what is in their way
+	local hasStarted = pipeline.reclaimStarted[p.order]
+	if not isReclaimEligible or (hasStarted and not shouldRetryReclaim(pipeline, p.order, currentFrame)) then
+		return false
+	end
+	local blockers = findBlockersAtPosition(bx, bz, p.xsize, p.zsize, p.facing, builderID, buildingDefIDBeingPlaced, p.modifierActive)
+	if #blockers > 0 and giveReclaimOrdersFromNanos(blockers) > 0 then
+		if hasStarted then
+			pipeline.reclaimRetries[p.order] = (pipeline.reclaimRetries[p.order] or 0) + 1
+		end
+		pipeline.reclaimStarted[p.order] = true
+		pipeline.lastReclaimAttempt[p.order] = currentFrame
+		p.stuckSince = nil
+		return false
+	end
+
+	-- The placed building stands here: under construction, or built from a second order for this position
+	local placedUnitID = findPlacedUnit(p)
+	if placedUnitID then
+		p.stuckSince = nil
+		return not GetUnitIsBeingBuilt(placedUnitID)
+	end
+
+	-- Nothing that Phoenix may reclaim, or no turret that reaches it. The build leaves after a
+	-- while, so that it does not hold a reclaim slot for good.
+	p.stuckSince = p.stuckSince or currentFrame
+	if currentFrame - p.stuckSince < GIVE_UP_DELAY then
+		return false
+	end
+	Spring.Echo('Phoenix Engine: gave up on a replacement that stays blocked')
+	return true
+end
+
 -- Main game frame processing
 function widget:GameFrame(n)
 	if nanoCache.needsUpdate or (n - nanoCache.lastUpdate) >= NANO_CACHE_UPDATE_INTERVAL then
@@ -776,6 +891,9 @@ function widget:GameFrame(n)
 	end
 	if n % 30 ~= 0 then
 		return
+	end
+	if next(givenBuildOrders) then
+		givenBuildOrders = {}
 	end
 
 	local currentFrame = Spring.GetGameFrame()
@@ -818,75 +936,12 @@ function widget:GameFrame(n)
 			local i = 1
 			while i <= #pipeline.currentlyProcessing do
 				local p = pipeline.currentlyProcessing[i]
-				local bx, bz = p.params[1], p.params[3]
-				local buildingDefIDBeingPlaced = -p.cmdID
-				local shouldStart = not pipeline.reclaimStarted[p.order]
-				local shouldRetry = pipeline.reclaimStarted[p.order] and shouldRetryReclaim(pipeline, p.order, currentFrame)
-
-				-- Check if we should reclaim for this build based on position in queue
-				local shouldReclaimForThisBuild = reclaimEligibility[p] == true
-
-				-- Check construction state BEFORE reclaim to avoid reclaiming our own completed buildings
-				local constructionInfo = pipeline.buildingsUnderConstruction[p.order]
-
-				-- Handle reclaim retry logic (only when not yet building, and game engine says position is actually blocked)
-				if not constructionInfo then
-					local stillBlocked = Spring.TestBuildOrder(buildingDefIDBeingPlaced, bx, p.params[2], bz, p.facing) == 0
-
-					if shouldRetry and shouldReclaimForThisBuild and stillBlocked then
-						local blockers = findBlockersAtPosition(bx, bz, p.xsize, p.zsize, p.facing, builderID, buildingDefIDBeingPlaced)
-						if #blockers > 0 then
-							pipeline.reclaimRetries[p.order] = (pipeline.reclaimRetries[p.order] or 0) + 1
-							giveReclaimOrdersFromNanos(blockers)
-							pipeline.lastReclaimAttempt[p.order] = currentFrame
-						end
-					elseif shouldStart and shouldReclaimForThisBuild and stillBlocked then
-						local blockers = findBlockersAtPosition(bx, bz, p.xsize, p.zsize, p.facing, builderID, buildingDefIDBeingPlaced)
-						if #blockers > 0 then
-							giveReclaimOrdersFromNanos(blockers)
-							pipeline.reclaimStarted[p.order] = true
-							pipeline.lastReclaimAttempt[p.order] = currentFrame
-						end
-					end
-				end
-				if constructionInfo then
-					if isBuildComplete(constructionInfo) then
-						pipeline.buildingsUnderConstruction[p.order] = nil
-						clearPipelineOrder(pipeline, p.order)
-						removeVisualIndicator(builderID, bx, bz)
-						table.remove(pipeline.currentlyProcessing, i)
-					else
-						-- If position is now clear but building isn't complete, it was destroyed
-						-- Only check after giving nanos time to start construction (90 frames ~3s)
-						if currentFrame - constructionInfo.startFrame > 90 then
-							local canRebuild = Spring.TestBuildOrder(buildingDefIDBeingPlaced, bx, p.params[2], bz, p.facing)
-							if canRebuild ~= 0 then
-								pipeline.buildingsUnderConstruction[p.order] = nil
-							end
-						end
-						i = i + 1
-					end
+				if advanceBuild(pipeline, builderID, p, reclaimEligibility[p] == true, currentFrame) then
+					clearPipelineOrder(pipeline, p.order)
+					removeVisualIndicator(builderID, p.params[1], p.params[3])
+					table.remove(pipeline.currentlyProcessing, i)
 				else
-					-- Check if ready to build using game engine's placement check
-					local canBuild = Spring.TestBuildOrder(buildingDefIDBeingPlaced, bx, p.params[2], bz, p.facing)
-					if canBuild ~= 0 then
-						local aliveBuilders = getAliveBuilders(p.builders)
-						if #aliveBuilders > 0 then
-							GiveOrderToUnitArray(aliveBuilders, p.cmdID, p.params, {'shift'})
-							pipeline.buildingsUnderConstruction[p.order] = {
-								position = {bx, bz},
-								footprint = {p.xsize * 4, p.zsize * 4},
-								unitDefID = -p.cmdID,
-								startFrame = currentFrame
-							}
-						else
-							clearPipelineOrder(pipeline, p.order)
-							removeVisualIndicator(builderID, bx, bz)
-							table.remove(pipeline.currentlyProcessing, i)
-						end
-					else
-						i = i + 1
-					end
+					i = i + 1
 				end
 			end
 		end
@@ -979,7 +1034,7 @@ function widget:CommandNotify(cmdID, cmdParams, cmdOptions)
 		return false
 	end
 	local blockers, buildingAreaX, buildingAreaZ =
-		findBlockersAtPosition(bx, bz, xsize, zsize, facing, assignedBuilderID, buildingDefID)
+		findBlockersAtPosition(bx, bz, xsize, zsize, facing, assignedBuilderID, buildingDefID, F14_MODIFIER_ACTIVE)
 	if #blockers == 0 then
 		return false
 	end
@@ -993,7 +1048,8 @@ function widget:CommandNotify(cmdID, cmdParams, cmdOptions)
 		zsize = zsize,
 		facing = facing,
 		order = buildOrderCounter,
-		blockers = blockers
+		blockers = blockers,
+		modifierActive = F14_MODIFIER_ACTIVE -- the pass reclaims with the modifier of the placement
 	}
 	addVisualIndicator(assignedBuilderID, bx, bz, buildingAreaX, buildingAreaZ)
 
