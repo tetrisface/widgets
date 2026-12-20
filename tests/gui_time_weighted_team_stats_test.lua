@@ -56,6 +56,23 @@ do
 	eq(select('dmgEff', 'damageDealt', true, 'dmgEff'), 'dmgEff/damageDealt/true', 'clicking a graph-only stat again changes nothing')
 end
 
+section('ratio stats only in the Lines graph')
+do
+	local tabs = { { key = 'damageDealt' }, { key = 'dmgEff' } }
+	local function keys(list)
+		local out = {}
+		for i, tab in ipairs(list) do
+			out[i] = tab.key
+		end
+		return table.concat(out, ',')
+	end
+	eq(keys(Controls.StatTabs(tabs, 'normalized')), 'damageDealt', 'a stacked graph drops the ratio stat')
+	eq(keys(Controls.StatTabs(tabs, 'overlay')), 'damageDealt,dmgEff', 'the Lines graph offers it')
+	eq(Controls.StatForMode('dmgEff', 'absolute'), 'damageDealt', 'a stacked graph shows damage dealt in its place')
+	eq(Controls.StatForMode('dmgEff', 'overlay'), 'dmgEff', 'the Lines graph keeps it')
+	eq(Controls.StatForMode('metalProduced', 'normalized'), 'metalProduced', 'other stats stay in every mode')
+end
+
 section('dropdown options')
 do
 	eq(values(Controls.AggregationOptions(10, 8)), '1,2,8', 'window sizes with four complete windows, plus the current one')
