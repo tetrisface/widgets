@@ -41,7 +41,15 @@ local Config = {
 	graceFrames = 10,
 	searchRadius = 300,
 	ordersPerSecond = 20,
+	-- Orders shown with a spotlight on the unit and its new target, at most this many a second.
+	indicatorsPerSecond = 3,
 }
+
+-- A short, wide glow that fades in a second: eco cons marks its builders with tall, thin yellow,
+-- green and blue beams.
+local INDICATOR = { duration = 1, radiusCoefficient = 1.2, height = 60 }
+local SHOOTER_COLOUR = { 1, 0.45, 0.05, 0.8 }
+local TARGET_COLOUR = { 1, 0.1, 0.6, 0.8 }
 
 local spGetUnitDefID = Spring.GetUnitDefID
 local spGetUnitWeaponState = Spring.GetUnitWeaponState
@@ -53,6 +61,7 @@ local spGetUnitHealth = Spring.GetUnitHealth
 local spGetUnitsInCylinder = Spring.GetUnitsInCylinder
 local spGetUnitWeaponTryTarget = Spring.GetUnitWeaponTryTarget
 local spGiveOrderToUnit = Spring.GiveOrderToUnit
+local spGetGameFrame = Spring.GetGameFrame
 
 local ENEMY_UNITS = Spring.ENEMY_UNITS
 local TARGET_UNIT = 1
@@ -73,6 +82,19 @@ local myTeamID
 local director
 local profileOf = {} -- unitDefID -> Profile, or false for a unit that is not directed
 local armorTypeOf, powerOf = {}, {} -- unitDefID -> what a shot at such a unit needs to know
+local nextIndicatorFrame = 0
+
+--- Shows an order on the unit and its target, through BAR's Object Spotlight API.
+local function indicate(unitID, targetID)
+	local spotlight = WG.ObjectSpotlight
+	local frame = spGetGameFrame()
+	if not spotlight or frame < nextIndicatorFrame then
+		return
+	end
+	nextIndicatorFrame = frame + GAME_SPEED / Config.indicatorsPerSecond
+	spotlight.addSpotlight('unit', 'overkill_prevention', unitID, SHOOTER_COLOUR, INDICATOR)
+	spotlight.addSpotlight('unit', 'overkill_prevention', targetID, TARGET_COLOUR, INDICATOR)
+end
 
 local engine = {
 	reloadFrame = function(unitID, weaponNum)
@@ -123,6 +145,7 @@ local engine = {
 	end,
 	setTarget = function(unitID, targetID)
 		spGiveOrderToUnit(unitID, CMD_SET_TARGET, targetID, 0)
+		indicate(unitID, targetID)
 	end,
 	cancelTarget = function(unitID)
 		spGiveOrderToUnit(unitID, CMD_CANCEL_TARGET, NO_PARAMS, 0)

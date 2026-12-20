@@ -591,18 +591,18 @@ end)
 
 -- widget -----------------------------------------------------------------
 
--- The widget file against a fake Spring: two artillery units of team 0 (1 and 2) aim at enemy 11,
--- which one shot kills; enemy 12 stands next to it.
+-- The widget file against a fake Spring: artillery units of team 0 (1, 2, ...) aim at enemy 11,
+-- which one shot kills; enemies 12, 13, ... stand next to it, one for each further unit.
 local CMD_SET_TARGET = 34923
 
-local function loadWidget()
-	local game = { orders = {}, selected = {}, frame = 0, command = {}, rules = {} }
-	local units = {
-		[1] = { team = 0, def = 1, x = 0, z = 0, target = 11 },
-		[2] = { team = 0, def = 1, x = 0, z = 0, target = 11 },
-		[11] = { team = 1, def = 2, x = 300, z = 0, health = 100 },
-		[12] = { team = 1, def = 2, x = 320, z = 0, health = 100 },
-	}
+local function loadWidget(shooters)
+	local game = { orders = {}, selected = {}, frame = 0, command = {}, rules = {}, lit = {} }
+	local units, team = {}, {}
+	for i = 1, shooters or 2 do
+		units[i] = { team = 0, def = 1, x = 0, z = 0, target = 11 }
+		units[10 + i] = { team = 1, def = 2, x = 280 + 20 * i, z = 0, health = 100 }
+		team[i] = i
+	end
 	UnitDefs = {
 		{ weapons = { { weaponDef = 7, slavedTo = 0 } }, canFly = false, armorType = 0, power = 170 },
 		{ weapons = {}, canFly = false, armorType = 0, power = 60 },
@@ -621,7 +621,7 @@ local function loadWidget()
 		IsReplay = function() return false end,
 		GetMyTeamID = function() return 0 end,
 		GetGameFrame = function() return game.frame end,
-		GetTeamUnits = function() return { 1, 2 } end,
+		GetTeamUnits = function() return team end,
 		GetSelectedUnits = function() return game.selected end,
 		GetUnitDefID = function(id) return units[id] and units[id].def end,
 		GetUnitWeaponState = function(_, weaponNum, key)
@@ -656,6 +656,14 @@ local function loadWidget()
 		GiveOrderToUnit = function(id, cmdID, params, options)
 			game.orders[#game.orders + 1] = string.format('%d %d %s %s', id, cmdID, tostring(params), tostring(options))
 		end,
+	}
+	WG = {
+		ObjectSpotlight = {
+			addSpotlight = function(objectType, owner, id)
+				check(objectType == 'unit' and type(owner) == 'string', 'a spotlight on a unit, under a name')
+				game.lit[#game.lit + 1] = id
+			end,
+		},
 	}
 	dofile('Widgets/unit_overkill_prevention/unit_overkill_prevention.lua')
 	widget:Initialize()
@@ -711,6 +719,13 @@ test('a set target from the player hands the selected unit over', function()
 	eq(widget:CommandNotify(CMD_SET_TARGET, { 11 }, {}), false, 'the command still goes to the engine')
 	game.frames(100, 160)
 	eq(game.ordersFor(2), '', 'orders for the unit')
+end)
+
+test('an order lights up the unit and its new target, a few times a second at most', function()
+	local game = loadWidget(6)
+	game.frames(100, 110)
+	eq(#game.orders, 5, 'orders')
+	eq(table.concat(game.lit, ' '), '2 12', 'lit up')
 end)
 
 test('a unit that leaves the team is no longer directed', function()
