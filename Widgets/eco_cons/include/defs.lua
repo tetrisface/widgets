@@ -42,19 +42,16 @@ function Defs.energyMake(unitDef, game)
   return total
 end
 
--- metal one energy is worth: gui_build_cost_recovery's average conversion rate
-local METAL_PER_ENERGY = 0.015
-
--- What one building of the def gives for what it costs, comparable only within an eco type: energy
--- and build power per metal-valued cost, converters metal per energy. A converter's real price is the
--- energy it eats, so ranking it by its own cost would put the cheap, wasteful ones first.
+-- How well one building of the def uses what it takes up, comparable only within an eco type: energy
+-- and build power per square of ground, converters metal per energy eaten. Not per cost: a cheap
+-- building pays back sooner than the next tier (wind on a windy map, the T1 construction turret), so
+-- cost would keep filling the base with it after the player has moved up.
 function Defs.efficiency(unitDef, ecoType, game)
   if ecoType == 'mMM' then
     return Defs.metalMakingEfficiency(unitDef)
   end
   local output = ecoType == 'energy' and Defs.energyMake(unitDef, game) or (unitDef.buildSpeed or 0)
-  local metalValue = (unitDef.metalCost or 0) + (unitDef.energyCost or 0) * METAL_PER_ENERGY
-  return Numbers.safeDivide(output, metalValue, 0)
+  return Numbers.safeDivide(output, unitDef.xsize * unitDef.zsize, 0)
 end
 
 -- armfus, corfus and legfus_scav are one family: the same building in another faction's or the

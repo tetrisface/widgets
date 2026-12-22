@@ -393,11 +393,17 @@ end)
 -- an energy need high enough to place, and no other
 local STARVED_ENERGY = {power = 0, energy = 0.95, mMM = 0}
 
-test('energy and build power rank by output per metal-valued cost, converters by conversion rate', function()
-  local wind = unitDef({windGenerator = 25, metalCost = 40, energyCost = 175})
-  assertNear(Defs.efficiency(wind, 'energy', {tidal = 0, windMin = 5, windMax = 30}), 15 / 42.625, 1e-9, 'the map\'s average wind, capped by the turbine, per metal plus 0.015 per energy')
-  local nano = unitDef({buildSpeed = 200, metalCost = 200, energyCost = 2000})
-  assertNear(Defs.efficiency(nano, 'power', Game), 200 / 230, 1e-9, 'build power likewise')
+test('energy and build power rank by output per ground covered, converters by conversion rate', function()
+  local wind = unitDef({windGenerator = 25, xsize = 6, zsize = 6})
+  assertNear(Defs.efficiency(wind, 'energy', {tidal = 0, windMin = 5, windMax = 30}), 15 / 36, 1e-9, 'the map\'s average wind, capped by the turbine, per square')
+  -- on a constant wind of 25 the T2 turbine pays back in half the epic fusion's time, yet fills the base with 120 turbines for one of it
+  local windy = {tidal = 0, windMin = 25, windMax = 25}
+  local wind2 = unitDef({windGenerator = 500, metalCost = 370, energyCost = 1750, xsize = 12, zsize = 12, customParams = {energymultiplier = '10'}})
+  local epicFusion = unitDef({energyMake = 30000, metalCost = 90000, energyCost = 550000, xsize = 24, zsize = 24})
+  assertTrue(Defs.efficiency(epicFusion, 'energy', windy) > Defs.efficiency(wind2, 'energy', windy), 'the epic fusion beats T2 wind on a windy map')
+  local nano = unitDef({buildSpeed = 200, metalCost = 230, energyCost = 3200, xsize = 6, zsize = 6})
+  local nano2 = unitDef({buildSpeed = 600, metalCost = 840, energyCost = 12800, xsize = 8, zsize = 8})
+  assertTrue(Defs.efficiency(nano2, 'power', windy) > Defs.efficiency(nano, 'power', windy), 'the T2 turret beats the T1 one, though it costs more per build power')
   local t1 = unitDef({metalCost = 1, energyCost = 1150, customParams = {energyconv_capacity = '70', energyconv_efficiency = '0.01429'}})
   local t2 = unitDef({metalCost = 380, energyCost = 21000, customParams = {energyconv_capacity = '600', energyconv_efficiency = '0.01724'}})
   assertTrue(Defs.efficiency(t2, 'mMM', Game) > Defs.efficiency(t1, 'mMM', Game), 'the T2 converter makes more metal per energy, though it costs more')
@@ -430,7 +436,7 @@ test('the most efficient family owned is extended, however much more went into a
   UnitDefs[12].energyMake = 100000
   setUp()
   api.placeForNeeds(100, STARVED_ENERGY)
-  assertEqual(state.lastOrder and state.lastOrder.params[2], -12, 'wind turbines that make more per cost win')
+  assertEqual(state.lastOrder and state.lastOrder.params[2], -12, 'wind turbines that make more on their ground win')
 
   state.lastOrder = nil
   state.openSpots = nil
