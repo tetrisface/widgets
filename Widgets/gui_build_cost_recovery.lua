@@ -54,6 +54,11 @@ local customFontSize = 16
 
 local cX, cY
 
+-- title position as a fraction of the view, nil until the panel is dragged
+local panelX, panelY
+-- far edges of the drawn panel, nil while it is hidden
+local panelRight, panelBottom
+
 -- local DAMAGE_PERIOD, weaponInfo = VFS.Include('LuaRules/Configs/area_damage_defs.lua', nil, VFS.RAW_FIRST)
 
 local update = 1.5
@@ -103,6 +108,7 @@ local spGetPlayerInfo = Spring.GetPlayerInfo
 local spGetTeamColor = Spring.GetTeamColor
 
 local spGetMouseState = Spring.GetMouseState
+local spGetModKeyState = Spring.GetModKeyState
 local spGetActiveCommand = Spring.GetActiveCommand
 local GetGroundInfo = Spring.GetGroundInfo
 local TraceScreenRay = Spring.TraceScreenRay
@@ -526,6 +532,12 @@ function widget:Update(deltaTime)
     return
   end
 
+  -- ctrl keeps the panel up, so the mouse can leave the unit and drag the panel
+  local _, ctrl = spGetModKeyState()
+  if uDefID and ctrl then
+    return
+  end
+
   if (timeCounter < update) then
     timeCounter = timeCounter + deltaTime
     return
@@ -547,6 +559,30 @@ function widget:Update(deltaTime)
   end
 end
 
+function widget:MousePress(x, y, button)
+  local _, ctrl = spGetModKeyState()
+  if button ~= 1 or not ctrl or not panelRight then
+    return false
+  end
+  if x < cX - bgpadding or x > panelRight or y < panelBottom or y > cYstart + (fontSize / 2) + bgpadding then
+    return false
+  end
+  panelX, panelY = cX / vsx, cYstart / vsy
+  return true
+end
+
+function widget:MouseMove(_, _, dx, dy)
+  panelX, panelY = panelX + dx / vsx, panelY + dy / vsy
+end
+
+function widget:GetConfigData()
+  return { panelX = panelX, panelY = panelY }
+end
+
+function widget:SetConfigData(data)
+  panelX, panelY = data.panelX, data.panelY
+end
+
 function widget:DrawScreen()
   if uDefID then
     local time = Spring.DiffTimers(Spring.GetTimer(), startTimer)
@@ -557,6 +593,7 @@ function widget:DrawScreen()
 
   if not uDefID then
     RemoveGuishader()
+    panelRight = nil
     startTimer = Spring.GetTimer()
     return
   end
@@ -569,8 +606,8 @@ function widget:DrawScreen()
 
   maxWidth = 0
 
-  cX = (vsx * .05) + xOffset
-  cY = vsy + (yOffset * .5)
+  cX = panelX and panelX * vsx or (vsx * .05) + xOffset
+  cY = panelY and panelY * vsy or vsy + (yOffset * .5)
   cYstart = cY
 
   local displayName = uDef.translatedHumanName or uDef.humanName or uDef.name
@@ -909,6 +946,9 @@ function widget:DrawScreen()
   RectRound(floor(cX - bgpadding) + cornersize, ceil(cY + (fontSize / 3) + bgpadding) + cornersize, ceil(cX + maxWidth + bgpadding) - cornersize, floor(cYstart - bgpadding) - cornersize, bgcornerSize)
 
   DrawTextBuffer()
+
+  panelRight = cX + max(maxWidth, gl.GetTextWidth(text) * fontSize) + bgpadding
+  panelBottom = min(cY + (fontSize / 3), cYstart - 2 * bgpadding) + bgpadding
 
   if (WG['guishader_api'] ~= nil) then
     guishaderEnabled = true

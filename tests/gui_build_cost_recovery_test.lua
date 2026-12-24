@@ -11,7 +11,9 @@ end
 
 local ARMMAKR, T1METALGENERATOR, T5SANCTUARY = 1, 2, 3
 local traceResult, tooltip = {}, ''
-local drawn = {}
+local drawn, drawnAt = {}, {}
+local ctrl = false
+local viewX, viewY = 1920, 1080
 
 UnitDefs = {
 	{ id = ARMMAKR, name = 'armmakr', humanName = '', translatedHumanName = 'Energy Converter' },
@@ -31,14 +33,18 @@ gl = {
 	Color = function() end,
 	Rect = function() end,
 	GetTextWidth = function() return 0.1 end,
-	GetViewSizes = function() return 1920, 1080 end,
-	Text = function(text) drawn[#drawn + 1] = text end,
+	GetViewSizes = function() return viewX, viewY end,
+	Text = function(text, x, y)
+		drawn[#drawn + 1] = text
+		drawnAt[#drawnAt + 1] = { x = x, y = y }
+	end,
 }
 include = function() end
 Spring = {
 	GetViewGeometry = function() return 1920, 1080 end,
 	GetTimer = function() return 0 end,
 	GetMouseState = function() return 10, 20 end,
+	GetModKeyState = function() return false, ctrl, false, false end,
 	GetActiveCommand = function() return nil end,
 	TraceScreenRay = function() return traceResult[1], traceResult[2] end,
 	GetUnitDefID = function(unitID) return ({ [500] = T1METALGENERATOR, [600] = T5SANCTUARY })[unitID] end,
@@ -98,5 +104,47 @@ local formatDuration = upvalue(widget.DrawScreen, 'formatDuration')
 assertEqual(formatDuration(59.6), '60 sec (1 min 0 sec)', 'rounds up across a minute boundary')
 assertEqual(formatDuration(119.4), '119 sec (1 min 59 sec)', 'rounds down')
 assertEqual(formatDuration(349.05), '349 sec (5 min 49 sec)', 'sanctuary-sized duration')
+
+-- ctrl + left drag moves the panel, and the position survives a reload
+local function titlePosition()
+	drawnAt = {}
+	widget:DrawScreen()
+	return drawnAt[1].x, drawnAt[1].y
+end
+
+local titleX, titleY = titlePosition()
+assertEqual(widget:MousePress(titleX, titleY, 1), false, 'a click without ctrl passes through')
+
+ctrl = true
+assertEqual(widget:MousePress(titleX - 500, titleY, 1), false, 'a ctrl click beside the panel passes through')
+assertEqual(widget:MousePress(titleX, titleY, 3), false, 'a ctrl right click passes through')
+
+traceResult = { 'ground', { 1, 2, 3 } }
+tooltip = 'Pos 100 200 Elevation: 10'
+assertEqual(hoveredUnitDefID(), T5SANCTUARY, 'ctrl keeps the panel when the mouse leaves the unit')
+
+assertEqual(widget:MousePress(titleX, titleY, 1), true, 'a ctrl click on the panel starts the drag')
+widget:MouseMove(titleX - 300, titleY - 200, -300, -200, 1)
+local movedX, movedY = titlePosition()
+assertEqual(math.floor(movedX - titleX + 0.5), -300, 'the panel follows the mouse sideways')
+assertEqual(math.floor(movedY - titleY + 0.5), -200, 'the panel follows the mouse vertically')
+
+ctrl = false
+assertEqual(hoveredUnitDefID(), nil, 'the panel hides again without ctrl')
+widget:DrawScreen()
+ctrl = true
+assertEqual(widget:MousePress(movedX, movedY, 1), false, 'a hidden panel takes no clicks')
+
+local saved = widget:GetConfigData()
+dofile(widgetPath)
+widget:SetConfigData(saved)
+viewX, viewY = 960, 540
+widget:Initialize()
+ctrl = false
+traceResult = { 'unit', 600 }
+hoveredUnitDefID()
+local loadedX, loadedY = titlePosition()
+assertEqual(math.floor(loadedX * 2 + 0.5), math.floor(movedX + 0.5), 'the saved x scales with the view size')
+assertEqual(math.floor(loadedY * 2 + 0.5), math.floor(movedY + 0.5), 'the saved y scales with the view size')
 
 print('All build cost recovery tests passed.')
