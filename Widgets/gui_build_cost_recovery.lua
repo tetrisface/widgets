@@ -299,14 +299,19 @@ local function getMexPlacementCoords()
   return x, z
 end
 
--- Tooltip text is unreliable here: a tweakdefs `description` replaces the internal name the engine tooltip carries.
-local function getHoveredUnitDefID()
+-- The unit the engine tooltip describes: the one under the cursor (world or minimap), else the first selected one.
+-- Its text is unreliable here: a tweakdefs `description` replaces the internal name the engine tooltip carries.
+local function getTooltipUnitDefID()
   local mx, my = spGetMouseState()
-  local kind, unitID = TraceScreenRay(mx, my)
-  if kind ~= 'unit' then
+  -- onlyCoords, useMinimap, includeSky, ignoreWater: the same trace as the tooltip's
+  local kind, unitID = TraceScreenRay(mx, my, false, true, false, true)
+  if kind == 'feature' then
     return nil
   end
-  return Spring.GetUnitDefID(unitID)
+  if kind ~= 'unit' then
+    unitID = Spring.GetSelectedUnits()[1]
+  end
+  return unitID and Spring.GetUnitDefID(unitID)
 end
 
 local function getAverageMexOutput(uDef)
@@ -374,6 +379,10 @@ end
 
 -- round the total once, then split, so the parts always agree: 59.6 -> "60 sec (1 min 0 sec)"
 local function formatDuration(seconds)
+  -- upkeep can cancel an extractor's output; the engine's %i throws on infinity and overflows past 32 bits
+  if not (seconds >= 0 and seconds < 2 ^ 31) then
+    return 'Unknown'
+  end
   local total = floor(seconds + 0.5)
   return format('%i sec (%i min %i sec)', total, floor(total / 60), total % 60)
 end
@@ -544,12 +553,12 @@ function widget:Update(deltaTime)
   end
 
   timeCounter = 0
-  uDefID = getHoveredUnitDefID()
+  uDefID = getTooltipUnitDefID()
   if uDefID then
     return
   end
 
-  -- fallback for hovers the world trace misses, e.g. units on the minimap
+  -- the text still names what is left, e.g. a wreck
   local text = Spring.GetCurrentTooltip()
   if text and text ~= '' then
     local i = string.find(text, 'Pos', 1, true)
