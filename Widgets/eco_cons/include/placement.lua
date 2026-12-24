@@ -18,6 +18,7 @@ local PLACE_BATCH_MAX = 6              -- buildings placed per round at most
 local PLACE_QUEUE_SCAN_DEPTH = 200     -- orders read per builder when collecting what is already queued
 local PLACE_AFFORD_SECONDS = 20        -- a round costs no more metal than is stored plus this much income
 local PLACE_MAX_INTERRUPTION = 3       -- who may place: 1 only builders with nothing to do, 2 also guarding ones, 3 also ones on their own build queue
+local PLACE_BLOCK_MAX = 4              -- buildings per block where a small gap stops a chain explosion: what one explosion may cost
 local PLACE_POWER_UTILIZATION = 0.75   -- build power is only placed while at least this share of the existing one is building
 -- Spring.TestBuildOrder never returns the documented 3 (open): the engine folds it into 2
 -- (reclaimable) for backward compatibility, and a feature in the way comes back as a second value.
@@ -184,23 +185,31 @@ function Placement:queuedFootprints()
   return footprints
 end
 
+local function footprintKey(x, z)
+  return math.floor(x / 8 + 0.5) .. ':' .. math.floor(z / 8 + 0.5)
+end
+
 -- The family's footprints: the standing buildings plus its queued ones, so a building the player
--- has queued counts as part of the layout it belongs to.
+-- has queued counts as part of the layout it belongs to. Each spot once: a group's builders all hold
+-- the same order, and a frame's builder still holds the order for it.
 function Placement:withQueuedAnchors(anchors, family, queued)
   local isFamilyDef = {}
   for _, unitDefID in ipairs(self.context.defs.familyDefIds[family]) do
     isFamilyDef[unitDefID] = true
   end
-  local cluster = {}
-  for i = 1, #anchors do
-    cluster[i] = anchors[i]
+  local footprints, isListed = {}, {}
+  for i, anchor in ipairs(anchors) do
+    footprints[i] = anchor
+    isListed[footprintKey(anchor.x, anchor.z)] = true
   end
   for _, footprint in ipairs(queued) do
-    if isFamilyDef[footprint.unitDefID] then
-      cluster[#cluster + 1] = footprint
+    local key = footprintKey(footprint.x, footprint.z)
+    if isFamilyDef[footprint.unitDefID] and not isListed[key] then
+      isListed[key] = true
+      footprints[#footprints + 1] = footprint
     end
   end
-  return cluster
+  return footprints
 end
 
 -- The unitDefID this mobile builder places for the family, and how much of an interruption that
@@ -265,14 +274,12 @@ function Placement:leastBusyBuilder(family, anchors, frame, pass)
   return bestId, bestDefID
 end
 
--- Footprints grouped into clusters {members, minX, maxX, minZ, maxZ, x, z}, largest first. Two are
--- in one cluster when the gap between them, along each axis, would hold at most one more of them:
--- a hole the player left to fill, not the spacing they keep between clusters.
-function Placement.clusters(footprints)
-  local byX, maxReach = {}, 0
+-- Footprints in lists of those joined to one another, directly or through others in the list. Only
+-- pairs at most maxDistance apart along x are tried.
+local function groupsOf(footprints, maxDistance, isJoined)
+  local byX = {}
   for i, footprint in ipairs(footprints) do
     byX[i] = footprint
-    maxReach = math.max(maxReach, 4 * math.max(footprint.halfX, footprint.halfZ))
   end
   table.sort(byX, function(a, b) return a.x < b.x end)
 
@@ -291,39 +298,106 @@ function Placement.clusters(footprints)
     local a = byX[i]
     for j = i + 1, #byX do
       local b = byX[j]
-      if b.x - a.x > maxReach then break end
-      local width = 2 * math.min(math.max(a.halfX, a.halfZ), math.max(b.halfX, b.halfZ))
-      local gapX = math.abs(a.x - b.x) - a.halfX - b.halfX
-      local gapZ = math.abs(a.z - b.z) - a.halfZ - b.halfZ
-      if gapX <= width and gapZ <= width then
+      if b.x - a.x > maxDistance then break end
+      if isJoined(a, b) then
         parent[root(j)] = root(i)
       end
     end
   end
 
-  local byRoot, clusters = {}, {}
+  local byRoot, groups = {}, {}
   for i, footprint in ipairs(byX) do
-    local cluster = byRoot[root(i)]
-    if not cluster then
-      cluster = {members = {}, minX = math.huge, maxX = -math.huge, minZ = math.huge, maxZ = -math.huge}
-      byRoot[root(i)] = cluster
-      clusters[#clusters + 1] = cluster
+    local group = byRoot[root(i)]
+    if not group then
+      group = {}
+      byRoot[root(i)] = group
+      groups[#groups + 1] = group
     end
-    cluster.members[#cluster.members + 1] = footprint
-    cluster.minX = math.min(cluster.minX, footprint.x - footprint.halfX)
-    cluster.maxX = math.max(cluster.maxX, footprint.x + footprint.halfX)
-    cluster.minZ = math.min(cluster.minZ, footprint.z - footprint.halfZ)
-    cluster.maxZ = math.max(cluster.maxZ, footprint.z + footprint.halfZ)
+    group[#group + 1] = footprint
   end
-  for _, cluster in ipairs(clusters) do
+  return groups
+end
+
+local function distanceSq(a, b)
+  local deltaX, deltaZ = a.x - b.x, a.z - b.z
+  return deltaX * deltaX + deltaZ * deltaZ
+end
+
+-- Footprints grouped into clusters {members, minX, maxX, minZ, maxZ, x, z}, largest first. Two are
+-- in one cluster when the gap between them, along each axis, would hold at most one more of them:
+-- a hole the player left to fill, not the spacing they keep between clusters. A gap that stops a
+-- chain explosion is such spacing however small (chainReach: Defs.chainReach, 0 for none).
+function Placement.clusters(footprints, chainReach)
+  local maxDistance = 0
+  for _, footprint in ipairs(footprints) do
+    maxDistance = math.max(maxDistance, 4 * math.max(footprint.halfX, footprint.halfZ))
+  end
+  local groups = groupsOf(footprints, maxDistance, function(a, b)
+    local width = 2 * math.min(math.max(a.halfX, a.halfZ), math.max(b.halfX, b.halfZ))
+    local gapX = math.abs(a.x - b.x) - a.halfX - b.halfX
+    local gapZ = math.abs(a.z - b.z) - a.halfZ - b.halfZ
+    local isTouching = gapX <= 0 and gapZ <= 0
+    return gapX <= width and gapZ <= width and
+      (chainReach == 0 or isTouching or distanceSq(a, b) <= chainReach * chainReach)
+  end)
+
+  local clusters = {}
+  for i, members in ipairs(groups) do
+    local cluster = {members = members, minX = math.huge, maxX = -math.huge, minZ = math.huge, maxZ = -math.huge}
+    for _, footprint in ipairs(members) do
+      cluster.minX = math.min(cluster.minX, footprint.x - footprint.halfX)
+      cluster.maxX = math.max(cluster.maxX, footprint.x + footprint.halfX)
+      cluster.minZ = math.min(cluster.minZ, footprint.z - footprint.halfZ)
+      cluster.maxZ = math.max(cluster.maxZ, footprint.z + footprint.halfZ)
+    end
     cluster.x, cluster.z = (cluster.minX + cluster.maxX) / 2, (cluster.minZ + cluster.maxZ) / 2
+    clusters[i] = cluster
   end
   table.sort(clusters, function(a, b) return #a.members > #b.members end)
   return clusters
 end
 
-local function footprintKey(x, z)
-  return math.floor(x / 8 + 0.5) .. ':' .. math.floor(z / 8 + 0.5)
+-- The mean position {x, z} of every building in the clusters.
+local function middleOf(clusters)
+  local sumX, sumZ, count = 0, 0, 0
+  for _, cluster in ipairs(clusters) do
+    for _, member in ipairs(cluster.members) do
+      sumX, sumZ, count = sumX + member.x, sumZ + member.z, count + 1
+    end
+  end
+  return {x = sumX / count, z = sumZ / count}
+end
+
+-- Footprints in lists of those one chain explosion can take together; none where the reach is 0.
+function Placement.blastBlocks(footprints, chainReach)
+  if chainReach == 0 then
+    return {}
+  end
+  return groupsOf(footprints, chainReach, function(a, b) return distanceSq(a, b) <= chainReach * chainReach end)
+end
+
+-- The blast blocks a building at the spot would be part of: with two or more it would join them into one.
+local function blocksReachedFrom(round, spot)
+  local reached = {}
+  for _, block in ipairs(round.blocks) do
+    for _, member in ipairs(block) do
+      if distanceSq(member, spot) <= round.chainReach * round.chainReach then
+        reached[#reached + 1] = block
+        break
+      end
+    end
+  end
+  return reached
+end
+
+-- The gap that keeps two of the def out of each other's chain reach, on the 16 elmo build grid; nil where
+-- none is needed or it would take more than one building's width.
+local function chainGap(unitDef, chainReach)
+  local width = math.min(unitDef.xsize, unitDef.zsize) * 8
+  local gap = (math.floor((chainReach - width) / 16) + 1) * 16
+  if chainReach > 0 and gap <= width then
+    return gap
+  end
 end
 
 local function overlapsAny(footprints, x, z, halfX, halfZ)
@@ -348,17 +422,38 @@ local function countQueued(queued, unitDefID)
   return count
 end
 
--- Up to `count` open spots as {x, y, z, facing, halfX, halfZ}, each touching a member or a spot
--- chosen before it, none overlapping another or a queued building. With keepOutline only holes
--- inside the cluster's outline (the rectangle its members span) count: that outline is the
--- player's and orders never extend it. Members are tried nearest the cluster's middle first.
-function Placement:openAdjacentSpots(unitDefID, cluster, count, queued, keepOutline)
+-- The spot {x, y, z, facing, halfX, halfZ} when the round's def can be built there: on open ground, not
+-- where something is queued, and part of at most maxBlocks blast blocks.
+function Placement:openSpotAt(round, x, z, facing, maxBlocks)
   local engine = self.engine
+  local y = engine.GetGroundHeight(x, z)
+  local status, blockingFeatureID = engine.TestBuildOrder(round.unitDefID, x, y, z, facing)
+  if status ~= BUILD_SPOT_OPEN or blockingFeatureID then
+    return
+  end
+  local halfX, halfZ = Placement.halfExtents(round.unitDef, facing)
+  if overlapsAny(round.queued, x, z, halfX, halfZ) then
+    self.context.report('avoided_queued_spot')
+    return
+  end
+  local spot = {x = x, y = y, z = z, facing = facing, halfX = halfX, halfZ = halfZ}
+  if #blocksReachedFrom(round, spot) > maxBlocks then
+    self.context.report('avoided_chain')
+    return
+  end
+  return spot
+end
+
+-- Up to `count` open spots, each `gap` away (0: touching) from a member or a spot chosen before it, none
+-- overlapping another. With keepOutline only holes inside the cluster's outline (the rectangle its
+-- members span) count: that outline is the player's and orders never extend it. Members are tried
+-- nearest the cluster's middle first.
+-- round: {unitDefID, unitDef, queued, chainReach, blocks (Placement.blastBlocks)}.
+function Placement:openAdjacentSpots(round, cluster, count, keepOutline, gap)
   local innermostFirst = {}
   local occupied = {}
   for i, member in ipairs(cluster.members) do
-    local deltaX, deltaZ = member.x - cluster.x, member.z - cluster.z
-    innermostFirst[i] = {anchor = member, distanceSq = deltaX * deltaX + deltaZ * deltaZ}
+    innermostFirst[i] = {anchor = member, distanceSq = distanceSq(member, cluster)}
     occupied[footprintKey(member.x, member.z)] = true
   end
   table.sort(innermostFirst, function(a, b) return a.distanceSq < b.distanceSq end)
@@ -367,24 +462,23 @@ function Placement:openAdjacentSpots(unitDefID, cluster, count, queued, keepOutl
       z - halfZ >= cluster.minZ - 0.5 and z + halfZ <= cluster.maxZ + 0.5
   end
 
-  local unitDef = self.context.unitDefs[unitDefID]
   local spots = {}
-  local function takeOpenSpotsAround(aroundX, aroundZ, aroundHalfX, aroundHalfZ, facing)
-    local halfX, halfZ = Placement.halfExtents(unitDef, facing)
-    for _, position in ipairs(Placement.adjacentPositions(aroundX, aroundZ, aroundHalfX, aroundHalfZ, halfX, halfZ)) do
+  local function takeOpenSpotsAround(anchor)
+    local facing = anchor.facing
+    local halfX, halfZ = Placement.halfExtents(round.unitDef, facing)
+    for _, position in ipairs(Placement.adjacentPositions(anchor.x, anchor.z, anchor.halfX + gap, anchor.halfZ + gap, halfX, halfZ)) do
       local x, z = position[1], position[2]
       -- a member's centre: inside a packed cluster, the test below would only say taken
       local isFree = #spots < count and (not keepOutline or isInsideOutline(x, z, halfX, halfZ)) and
         not occupied[footprintKey(x, z)] and not overlapsAny(spots, x, z, halfX, halfZ)
-      if isFree then
-        local y = engine.GetGroundHeight(x, z)
-        local status, blockingFeatureID = engine.TestBuildOrder(unitDefID, x, y, z, facing)
-        if status == BUILD_SPOT_OPEN and not blockingFeatureID then
-          if overlapsAny(queued, x, z, halfX, halfZ) then
-            self.context.report('avoided_queued_spot')
-          else
-            spots[#spots + 1] = {x = x, y = y, z = z, facing = facing, halfX = halfX, halfZ = halfZ}
-          end
+      -- a gap away starts a block of its own; touching belongs to the anchor's
+      local spot = isFree and self:openSpotAt(round, x, z, facing, gap > 0 and 0 or 1)
+      if spot then
+        spots[#spots + 1] = spot
+        -- the next spots keep their distance from this one's block too
+        local block = blocksReachedFrom(round, spot)[1]
+        if block then
+          block[#block + 1] = spot
         end
       end
     end
@@ -392,17 +486,66 @@ function Placement:openAdjacentSpots(unitDefID, cluster, count, queued, keepOutl
 
   for i = 1, math.min(#innermostFirst, PLACE_ANCHOR_TRIES) do
     if #spots >= count then break end
-    local anchor = innermostFirst[i].anchor
-    takeOpenSpotsAround(anchor.x, anchor.z, anchor.halfX, anchor.halfZ, anchor.facing)
+    takeOpenSpotsAround(innermostFirst[i].anchor)
   end
   -- still short: continue from the spots chosen so far
   local grownFrom = 1
   while #spots < count and grownFrom <= #spots do
-    local spot = spots[grownFrom]
-    takeOpenSpotsAround(spot.x, spot.z, spot.halfX, spot.halfZ, spot.facing)
+    takeOpenSpotsAround(spots[grownFrom])
     grownFrom = grownFrom + 1
   end
   return spots
+end
+
+-- The open spot touching the cluster that keeps its outline most square; of equals the one nearest another
+-- blast block, which lines the blocks up. nil when none is open.
+function Placement:squarestSpot(round, cluster)
+  local best, bestSide, bestDistanceSq
+  for _, member in ipairs(cluster.members) do
+    local halfX, halfZ = Placement.halfExtents(round.unitDef, member.facing)
+    for _, position in ipairs(Placement.adjacentPositions(member.x, member.z, member.halfX, member.halfZ, halfX, halfZ)) do
+      local spot = self:openSpotAt(round, position[1], position[2], member.facing, 1)
+      if spot then
+        local side = math.max(
+          math.max(cluster.maxX, spot.x + halfX) - math.min(cluster.minX, spot.x - halfX),
+          math.max(cluster.maxZ, spot.z + halfZ) - math.min(cluster.minZ, spot.z - halfZ)
+        )
+        local own, nearestSq = blocksReachedFrom(round, spot)[1], math.huge
+        for _, block in ipairs(round.blocks) do
+          for _, other in ipairs(block ~= own and block or {}) do
+            nearestSq = math.min(nearestSq, distanceSq(other, spot))
+          end
+        end
+        if not best or side < bestSide or (side == bestSide and nearestSq < bestDistanceSq) then
+          best, bestSide, bestDistanceSq = spot, side, nearestSq
+        end
+      end
+    end
+  end
+  return best
+end
+
+-- Where one more building goes once no hole is left: touching the family, or where a small gap stops
+-- their chain explosion, in the block nearest to full, or at the start of a new one when all are.
+function Placement:suggestedSpot(round, clusters)
+  local gap = chainGap(round.unitDef, round.chainReach)
+  for _, cluster in ipairs(clusters) do
+    local spot = gap and #cluster.members < PLACE_BLOCK_MAX and self:squarestSpot(round, cluster)
+    if spot then
+      return spot
+    end
+  end
+  if gap then
+    -- new blocks go around the middle of them all, or they would trail off in a line
+    local middle = middleOf(clusters)
+    table.sort(clusters, function(a, b) return distanceSq(a, middle) < distanceSq(b, middle) end)
+  end
+  for _, cluster in ipairs(clusters) do
+    local spot = self:openAdjacentSpots(round, cluster, 1, false, gap or 0)[1]
+    if spot then
+      return spot
+    end
+  end
 end
 
 function Placement:placeOne(ecoType, frame, eco, pass)
@@ -426,20 +569,26 @@ function Placement:placeOne(ecoType, frame, eco, pass)
     self.lastFrame[ecoType] = frame
     return report('noplace_limit')
   end
-  local clusters = Placement.clusters(self:withQueuedAnchors(anchors, family, queued))
+  local footprints = self:withQueuedAnchors(anchors, family, queued)
+  local chainReach = self.context.defs.familyChainReach[family]
+  local round = {
+    unitDefID = unitDefID,
+    unitDef = unitDef,
+    queued = queued,
+    chainReach = chainReach,
+    blocks = Placement.blastBlocks(footprints, chainReach)
+  }
+  local clusters = Placement.clusters(footprints, chainReach)
   local spots = {}
   for _, cluster in ipairs(clusters) do
     -- a lone building's outline is itself: nothing to fill, and its spacing is kept
     if #spots == 0 and #cluster.members > 1 then
-      spots = self:openAdjacentSpots(unitDefID, cluster, wanted, queued, true)
+      spots = self:openAdjacentSpots(round, cluster, wanted, true, 0)
     end
   end
   local isSuggestion = #spots == 0
-  -- no hole left: one building touching the family, for the player to place there or elsewhere
-  for _, cluster in ipairs(clusters) do
-    if #spots == 0 then
-      spots = self:openAdjacentSpots(unitDefID, cluster, 1, queued, false)
-    end
+  if isSuggestion then
+    spots = {self:suggestedSpot(round, clusters)}
   end
   if #spots == 0 then return report('noplace_spot') end
 

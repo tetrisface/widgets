@@ -426,7 +426,7 @@ function widget:Initialize()
   end
 
   myTeamId = Spring.GetMyTeamID()
-  defs = Defs.build(UnitDefs, Game)
+  defs = Defs.build(UnitDefs, Game, WeaponDefNames)
   roster = Roster.new(NewSetList)
   forwardedFromTargetIds = NewSetList()
   trendWindow = Economy.newTrendWindow()

@@ -1,5 +1,5 @@
 -- Run with: lua tests/eco_cons_test.lua
--- luacheck: globals ECO_CONS_TEST _G assert dofile error pcall print type
+-- luacheck: globals ECO_CONS_TEST _G assert dofile error pcall print setmetatable type
 
 local fake = dofile('tests/eco_cons_fake_engine.lua')
 local state, unitDef, initialize, resetCounters = fake.state, fake.unitDef, fake.initialize, fake.resetCounters
@@ -729,6 +729,145 @@ test('only holes inside a cluster are filled, never by a lone building of the ty
   UnitDefs[7], UnitDefs[10] = nil, nil
 end)
 
+local EXPLOSIONS = {
+  windboom = {damageAreaOfEffect = 90, edgeEffectiveness = 0.75, damages = {[0] = 89}},
+  fusionexplosion = {damageAreaOfEffect = 240, edgeEffectiveness = 0.75, damages = {[0] = 2650}}
+}
+
+local function turbineDef(overrides)
+  local def = unitDef({
+    name = 'armwin', energyMake = 10, canMove = false, xsize = 6, zsize = 6, health = 196, armorType = 0,
+    deathExplosion = 'windboom', collisionVolume = {scaleX = 34, scaleY = 80, scaleZ = 34}
+  })
+  for key, value in pairs(overrides or {}) do def[key] = value end
+  return def
+end
+
+test('the chain reach is how far apart a building survives three dying neighbours, from the live defs', function()
+  local reach = Defs.chainReach(turbineDef(), EXPLOSIONS)
+  assertTrue(reach > 80 and reach < 96, 'wind turbines: a gap of 32 still links them, one turbine of space does not')
+  assertEqual(Defs.chainReach(turbineDef({health = 1960, xsize = 12, zsize = 12}), EXPLOSIONS), 0, 'too tough to be killed by it')
+  assertEqual(Defs.chainReach(turbineDef({health = 340, xsize = 10, zsize = 10}), EXPLOSIONS), 0, 'too wide for it to reach the next one')
+  assertEqual(Defs.chainReach(turbineDef({deathExplosion = 'none'}), EXPLOSIONS), 0, 'no such explosion')
+  assertEqual(Defs.chainReach(turbineDef(), {}), 0, 'no explosion data')
+end)
+
+test('turbines that set each other off are placed in small blocks a gap apart, never joining two', function()
+  WeaponDefNames = EXPLOSIONS
+  UnitDefs[7] = turbineDef()
+  UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
+  -- one round, on open ground unless given openSpots: {ordered, suggested}, each a list of {x, z}
+  local function place(standing, queue, openSpots)
+    local builders, defIDs = {110, 111, 112}, {}
+    state.teamUnitsByDefs, state.health, state.positions, state.commands = {}, {}, {}, {}
+    for _, unitID in ipairs(builders) do
+      defIDs[unitID] = 10
+      state.positions[unitID] = {0, 0, 0}
+      state.commands[unitID] = queue
+    end
+    for i, spot in ipairs(standing) do
+      state.teamUnitsByDefs[i], defIDs[700 + i] = 700 + i, 7
+      state.health[700 + i] = {health = 100, maxHealth = 100, build = 1}
+      state.positions[700 + i] = {spot[1], 0, spot[2]}
+    end
+    initialize(builders, defIDs)
+    state.openSpots = openSpots or setmetatable({}, {__index = function(_, spot)
+      local x, z = spot:match('(.+),(.+)')
+      for _, other in ipairs(standing) do
+        if math.abs(x - other[1]) < 48 and math.abs(z - other[2]) < 48 then return false end
+      end
+      return true
+    end})
+    state.teamResources.metal = {100000, 100000, 0, 100, 0, 0, 0, 0}
+    state.teamResources.energy = {10, 1000, 5000, 100, 100, 0, 0, 0}
+    state.selectedUnits = {}
+    api.refreshSelectedUnits()
+    state.orders = {}
+    api.placeForNeeds(100, STARVED_ENERGY)
+    local ordered, suggested = {}, {}
+    for i, order in ipairs(state.orders) do ordered[i] = {order.params[4], order.params[6]} end
+    for i, hint in ipairs(api.hints():list()) do suggested[i] = {hint.x, hint.z} end
+    return {ordered = ordered, suggested = suggested}
+  end
+  local function block(x, z)
+    return {x, z}, {x + 48, z}, {x, z + 48}, {x + 48, z + 48}
+  end
+  local function join(...)
+    local all = {}
+    for _, list in ipairs({...}) do
+      for _, spot in ipairs(list) do all[#all + 1] = spot end
+    end
+    return all
+  end
+  local function distanceToNearest(spot, standing)
+    local nearest = math.huge
+    for _, other in ipairs(standing) do
+      nearest = math.min(nearest, math.sqrt((spot[1] - other[1]) ^ 2 + (spot[2] - other[2]) ^ 2))
+    end
+    return nearest
+  end
+
+  local twoBlocks = join({block(1000, 1000)}, {block(1144, 1000)})
+  local round = place(twoBlocks)
+  assertEqual(#round.ordered, 0, 'the gap between two blocks is not a hole')
+  assertEqual(#round.suggested, 1, 'one turbine is suggested')
+  assertEqual(distanceToNearest(round.suggested[1], twoBlocks), 96, 'as the start of a new block, one turbine of space away')
+
+  -- the edge of a square of size x size turbines
+  local function ring(size)
+    local edge = {}
+    for i = 0, size - 1 do
+      for j = 0, size - 1 do
+        if i == 0 or j == 0 or i == size - 1 or j == size - 1 then edge[#edge + 1] = {1000 + 48 * i, 1000 + 48 * j} end
+      end
+    end
+    return edge
+  end
+  round = place(ring(3))
+  assertEqual(#round.ordered, 1, 'a hole inside one block is filled')
+  assertEqual(round.ordered[1][1] .. ',' .. round.ordered[1][2], '1048,1048', 'and only that')
+
+  -- a block of four in the middle of a wide ring, two turbines of space all around it
+  round = place(join(ring(8), {block(1144, 1144)}), nil, {['1048,1144'] = true, ['1096,1144'] = true})
+  assertEqual(#round.ordered, 1, 'the space is filled only as far as the ring and the block stay apart')
+  assertEqual(round.ordered[1][1], 1048, 'on the side of the ring')
+
+  round = place(join({block(1000, 1000)}, {{1144, 1048}}))
+  assertEqual(round.suggested[1][1] .. ',' .. round.suggested[1][2], '1144,1000', 'a second block lines up with the first')
+
+  -- the same order in three queues is one turbine, not three
+  round = place({{1000, 1000}}, {{id = -7, params = {1048, 0, 1000, 0}, tag = 1}})
+  assertEqual(distanceToNearest(round.suggested[1], {{1000, 1000}, {1048, 1000}}), 48, 'a block of two still grows')
+
+  -- built as told, from a single turbine
+  local standing = {{1000, 1000}}
+  while #standing < 16 do
+    round = place(standing)
+    local spots = join(round.ordered, round.suggested)
+    assertTrue(#spots > 0, 'there is always a next spot on open ground')
+    standing = join(standing, spots)
+  end
+  local footprints = {}
+  for i, spot in ipairs(standing) do footprints[i] = {x = spot[1], z = spot[2], halfX = 24, halfZ = 24} end
+  local clusters = Placement.clusters(footprints, 92)
+  assertEqual(#clusters, 4, 'sixteen turbines make four blocks')
+  for _, cluster in ipairs(clusters) do
+    assertEqual(#cluster.members, 4, 'of four each')
+    assertEqual(math.max(cluster.maxX - cluster.minX, cluster.maxZ - cluster.minZ), 96, 'two by two')
+  end
+
+  -- no small gap stops a fusion's explosion: they are packed as before, but two groups stay two
+  UnitDefs[7] = turbineDef({name = 'armfus', health = 3800, deathExplosion = 'fusionExplosion', collisionVolume = {scaleX = 91, scaleY = 57, scaleZ = 59}})
+  round = place(join({block(1000, 1000)}, {{1288, 1000}}))
+  assertEqual(distanceToNearest(round.suggested[1], {block(1000, 1000)}), 48, 'the largest group grows')
+  assertTrue(distanceToNearest(round.suggested[1], {{1288, 1000}}) > 217, 'on the side where it does not reach the other one')
+
+  WeaponDefNames = {}
+  state.orders, state.lastOrder = nil, nil
+  resetScenario()
+  UnitDefs[7], UnitDefs[10] = nil, nil
+end)
+
 test('a factory that makes mobile builders is build power one step removed, and is never placed', function()
   UnitDefs[14] = unitDef({name = 'corlab', canMove = false, isFactory = true, isBuilder = true, buildSpeed = 100, buildOptions = {15}})
   UnitDefs[15] = unitDef({name = 'corck', isBuilder = true, buildSpeed = 100, canAssist = true})
@@ -990,7 +1129,7 @@ test('resource and upkeep scans avoid redundant full-team engine calls', functio
 end)
 
 test('candidate scoring and radius-aware squared range preserve behavior', function()
-  local scores = Defs.build(UnitDefs, Game).score
+  local scores = Defs.build(UnitDefs, Game, WeaponDefNames).score
   assertNear(Dispatch.score({defId = 4}, {power = 0.2, energy = 0.3, mMM = 0.5}, scores), 0.44, 0.000001, 'each need weighs its def score')
 
   local builderSnapshot = {builder = {def = {buildDistance = 100, canMove = true}}, x = 0, z = 0, radius = 10}

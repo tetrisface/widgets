@@ -9,6 +9,10 @@ local Numbers = sibling('numbers')
 
 local Defs = {}
 
+-- What three neighbours dying one after another do at most, in hits of the bare explosion: the first
+-- turns the victim's armour towards it, and the engine doubles one that comes from behind (flanking).
+local CHAIN_HITS = 5
+
 -- power: build power; energy: energy makers; mMM: metal from extractors and makers
 Defs.ECO_TYPES = {'power', 'energy', 'mMM'}
 
@@ -52,6 +56,32 @@ function Defs.efficiency(unitDef, ecoType, game)
   end
   local output = ecoType == 'energy' and Defs.energyMake(unitDef, game) or (unitDef.buildSpeed or 0)
   return Numbers.safeDivide(output, unitDef.xsize * unitDef.zsize, 0)
+end
+
+-- Half the def's width as the engine measures blast distance: to its collision volume, which is narrower than
+-- the ground it covers.
+local function blastHalfWidth(unitDef)
+  local volume = unitDef.collisionVolume
+  if not volume or volume.defaultToFootPrint or volume.defaultToSphere then
+    return math.max(unitDef.xsize, unitDef.zsize) * 4
+  end
+  return math.max(volume.scaleX, volume.scaleZ) / 2
+end
+
+-- Distance between centres up to which neighbours of the def that die can take it with them; 0 where they
+-- cannot even when packed. Solves the engine's falloff (R - d) / (R - d * edge) for the distance d that
+-- leaves just enough damage to kill.
+function Defs.chainReach(unitDef, weaponDefNames)
+  local name = unitDef.deathExplosion or ''
+  local explosion = weaponDefNames[name] or weaponDefNames[name:lower()]
+  local damage = explosion and explosion.damages[unitDef.armorType] or 0
+  local neededShare = Numbers.safeDivide(unitDef.health or 0, CHAIN_HITS * damage, 1)
+  if neededShare >= 1 then
+    return 0
+  end
+  local radius, edge = explosion.damageAreaOfEffect, explosion.edgeEffectiveness
+  local reach = radius * (1 - neededShare) / (1 - neededShare * edge) + blastHalfWidth(unitDef)
+  return reach >= math.min(unitDef.xsize, unitDef.zsize) * 8 and reach or 0
 end
 
 -- armfus, corfus and legfus_scav are one family: the same building in another faction's or the
@@ -132,7 +162,7 @@ local function placeableOptions(builderDef, unitDefs, familyEcoType)
   return byFamily
 end
 
-function Defs.build(unitDefs, game)
+function Defs.build(unitDefs, game, weaponDefNames)
   local defs = {
     ecoType = {},                                  -- unitDefID -> eco type
     ofType = {power = {}, energy = {}, mMM = {}},  -- eco type -> {unitDefID...}
@@ -142,6 +172,7 @@ function Defs.build(unitDefs, game)
     familyDefIds = {},          -- family -> {unitDefID...}: a building in every faction's and the scavengers' version
     familyEcoType = {},         -- family -> eco type
     familyEfficiency = {},      -- family -> Defs.efficiency of its best version
+    familyChainReach = {},      -- family -> the longest Defs.chainReach of its versions
     placeableByBuilderDef = {}  -- mobile builder unitDefID -> family -> the unitDefID it builds for that family
   }
 
@@ -167,6 +198,7 @@ function Defs.build(unitDefs, game)
         table.insert(defs.familyDefIds[family], unitDefID)
         defs.familyEcoType[family] = ecoType
         defs.familyEfficiency[family] = math.max(defs.familyEfficiency[family] or 0, Defs.efficiency(unitDef, ecoType, game))
+        defs.familyChainReach[family] = math.max(defs.familyChainReach[family] or 0, Defs.chainReach(unitDef, weaponDefNames))
       end
     end
   end

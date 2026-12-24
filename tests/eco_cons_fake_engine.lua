@@ -134,6 +134,7 @@ CMD = {
   WAIT = 5
 }
 Game = {maxUnits = 32000, tidal = 10, windMax = 20, windMin = 5}
+WeaponDefNames = {}
 UnitDefs = {
   [1] = unitDef({
     buildOptions = {4},
