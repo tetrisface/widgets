@@ -222,30 +222,77 @@ end)
 
 print('Which turrets')
 
+-- Units that can only build, by number.
+local function builder(name, metalCost, buildOptions, fields)
+	return turret(merged({ name = name, translatedHumanName = name, metalCost = metalCost, buildOptions = buildOptions }, fields))
+end
+
+local function pathNames(path)
+	local list = {}
+	for i, step in ipairs(path or {}) do
+		list[i] = step.name .. (step.evolves and '*' or '')
+	end
+	return table.concat(list, ' > ')
+end
+
 test('a turret a tweak adds to a builder\'s menu is found, also through factories and evolutions', function()
 	local defs = {
-		{ buildOptions = { 2 }, customParams = { evolution_target = 'com2' } }, -- commander
-		{ buildOptions = { 3 }, customParams = {} }, -- factory
-		{ buildOptions = { 1, 4 }, customParams = {} }, -- constructor, and a cycle back
-		{ buildOptions = {}, customParams = {} },
-		{ buildOptions = { 6 }, customParams = {} }, -- com2
-		{ buildOptions = {}, customParams = {} },
-		{ buildOptions = {}, customParams = {} }, -- nobody builds this one
+		builder('commander', 0, { 2 }, { customParams = { evolution_target = 'com2' } }),
+		builder('factory', 0, { 3 }),
+		builder('constructor', 0, { 1, 4 }), -- and a cycle back
+		builder('turret', 0, {}),
+		builder('com2', 0, { 6 }),
+		builder('evolved turret', 0, {}),
+		builder('nobody builds this', 0, {}),
 	}
-	local found = Catalog.reachable(defs, { com2 = { id = 5 } }, { 1 })
-	eq(found[4], true, 'built by the constructor')
-	eq(found[6], true, 'built by the evolved commander')
-	eq(found[7], nil, 'not buildable')
+	local routes = Catalog.routes(Catalog.techTree(defs, { com2 = { id = 5 } }, false), { 1 })
+	eq(pathNames(Catalog.path(routes, 4)), 'commander > factory > constructor > turret', 'built by the constructor')
+	eq(pathNames(Catalog.path(routes, 6)), 'commander > com2* > evolved turret', 'built by the evolved commander')
+	eq(Catalog.path(routes, 7), nil, 'not buildable')
 end)
 
-test('mobile units, factories, mines and sea turrets on dry maps are left out', function()
-	eq(Catalog.isTurret(armed(1), false), true, 'turret')
-	eq(Catalog.isTurret(turret(), false), false, 'unarmed')
-	eq(Catalog.isTurret(merged(armed(1), { isImmobile = false }), false), false, 'mobile')
-	eq(Catalog.isTurret(merged(armed(1), { isFactory = true }), false), false, 'factory')
-	eq(Catalog.isTurret(merged(armed(1), { canKamikaze = true }), false), false, 'mine')
-	eq(Catalog.isTurret(merged(armed(1), { minWaterDepth = 10 }), false), false, 'sea turret, dry map')
-	eq(Catalog.isTurret(merged(armed(1), { minWaterDepth = 10 }), true), true, 'sea turret, wet map')
+test('the way to a turret has the fewest steps, then the cheapest units', function()
+	local defs = {
+		builder('commander', 2000, { 2, 3, 4 }),
+		builder('dear lab', 900, { 6 }),
+		builder('cheap lab', 500, { 5 }),
+		builder('hub', 1, { 7 }),
+		builder('dear constructor', 300, { 8 }),
+		builder('cheap constructor', 100, { 8 }),
+		builder('detour', 1, { 5, 6 }),
+		builder('turret', 0, {}),
+	}
+	local function way(...)
+		return pathNames(Catalog.path(Catalog.routes(Catalog.techTree(defs, {}, false), { ... }), 8))
+	end
+	eq(way(1), 'commander > cheap lab > dear constructor > turret', '800 M beats 1000 M, and the detour is a step longer')
+	eq(way(1, 6), 'cheap constructor > turret', 'a constructor you own is closer')
+end)
+
+test('units the game does not let you build are no way to a turret', function()
+	local function reached(fields, hasWater)
+		local defs = { builder('commander', 0, { 2 }), builder('yard', 0, { 3 }, fields), builder('turret', 0, {}) }
+		return Catalog.path(Catalog.routes(Catalog.techTree(defs, {}, hasWater), { 1 }), 3) ~= nil
+	end
+	eq(reached({ minWaterDepth = 10 }, false), false, 'shipyard on a dry map')
+	eq(reached({ minWaterDepth = 10 }, true), true, 'shipyard on a wet map')
+	eq(reached({ maxThisUnit = 0 }, false), false, 'disabled unit')
+	eq(reached({ customParams = { maxthisunit = '0' } }, false), false, 'unit disabled by its custom params')
+end)
+
+test('without a way, the cheapest unit that builds a turret is the one to get', function()
+	local defs = { builder('dear', 900, { 3 }), builder('cheap', 200, { 3 }), builder('turret', 0, {}) }
+	local tree = Catalog.techTree(defs, {}, false)
+	eq(pathNames(Catalog.lastStep(tree, 3)), 'cheap > turret', 'cheapest')
+	eq(pathNames(Catalog.lastStep(tree, 1)), 'dear', 'nobody builds it')
+end)
+
+test('mobile units, factories and mines are left out', function()
+	eq(Catalog.isTurret(armed(1)), true, 'turret')
+	eq(Catalog.isTurret(turret()), false, 'unarmed')
+	eq(Catalog.isTurret(merged(armed(1), { isImmobile = false })), false, 'mobile')
+	eq(Catalog.isTurret(merged(armed(1), { isFactory = true })), false, 'factory')
+	eq(Catalog.isTurret(merged(armed(1), { canKamikaze = true })), false, 'mine')
 end)
 
 test('targets take armour and categories from the enemy\'s own defs', function()
@@ -280,7 +327,7 @@ test('rows drop turrets without damage and sort the cheapest DPS first', functio
 	local defs = { turret({ metalCost = 300, weapons = { {} } }), turret({ metalCost = 100, weapons = { {} } }), turret({ weapons = { {} } }) }
 	local dps = { [defs[1]] = 100, [defs[2]] = 100, [defs[3]] = 0 }
 	local rows = Catalog.rows({
-		unitDefs = defs, reachable = { true, true, true }, hasWater = false, energyPerMetal = 70, seconds = 600,
+		unitDefs = defs, reachable = { {}, {}, {} }, energyPerMetal = 70, seconds = 600,
 		costPerDps = Metrics.costPerDps,
 		measure = function(unitDef)
 			return { dps = dps[unitDef], range = 1, metal = unitDef.metalCost, energy = 0, metalPerSecond = 0, energyPerSecond = 0, parts = {} }
@@ -323,6 +370,36 @@ test('the panel stays on screen and scrolls no further than its last row', funct
 	eq(layoutOf({ rowCount = 3, scroll = 5 }).rows[1].index, 1, 'a short list does not scroll')
 end)
 
+test('a zoomed table stays on screen and still scrolls to its last row', function()
+	local normal, zoomed = layoutOf(), layoutOf({ scale = 3 })
+	eq(zoomed.icon, 3 * normal.icon, 'larger pictures')
+	eq(zoomed.font, 3 * normal.font, 'larger names')
+	eq(zoomed.rect[1] >= 0 and zoomed.rect[2] >= 0 and zoomed.rect[3] <= 2560, true, 'on screen')
+	eq(#zoomed.rows < #normal.rows, true, 'fewer rows fit')
+	local rows = layoutOf({ scale = 3, scroll = zoomed.scrollMax }).rows
+	eq(rows[#rows].index, 40, 'the last row can be reached')
+	eq(layoutOf({ scale = 9 }).rect[3] <= 2560, true, 'never wider than the screen')
+end)
+
+test('the card of a turret stays on screen and leaves its row readable', function()
+	local function overlaps(a, b)
+		return a[1] < b[3] and b[1] < a[3] and a[2] < b[4] and b[2] < a[4]
+	end
+	local function check(message, panel, row)
+		local rect = Panel.card({
+			panel = panel, row = row, viewX = 2560, viewY = 1440, scale = 1, measure = textWidth, name = 'Turret', lines = { 'Gun' },
+			heading = 'Way', steps = { { defID = 1, name = 'Commander' }, { defID = 2, name = 'Turret' } },
+		}).rect
+		eq(rect[1] >= 0 and rect[2] >= 0 and rect[3] <= 2560 and rect[4] <= 1440, true, message .. ': on screen')
+		eq(overlaps(rect, row), false, message .. ': clear of the row')
+	end
+	check('room on the right', { 100, 900, 800, 1300 }, { 100, 1200, 800, 1222 })
+	check('room on the left', { 1800, 900, 2560, 1300 }, { 1800, 1200, 2560, 1222 })
+	check('table as wide as the screen, upper row', { 0, 0, 2560, 1300 }, { 0, 1200, 2560, 1260 })
+	check('table as wide as the screen, lower row', { 0, 0, 2560, 1300 }, { 0, 20, 2560, 80 })
+	check('low row beside the table', { 100, 0, 800, 1300 }, { 100, 5, 800, 27 })
+end)
+
 test('numbers stay short without losing the digits that rank turrets', function()
 	eq(Panel.short(90), '90', 'whole')
 	eq(Panel.short(0.589), '0.59', 'small')
@@ -348,10 +425,11 @@ print('Widget in a fake game')
 -- A commander that builds a gun with costly shots, a dear gun with free shots, and flak.
 local function startGame()
 	local printed, mouse = {}, { x = 0, y = 0 }
+	local game = { ctrl = false, frameNumber = 1, owned = { [0] = { [1] = 1 }, [1] = {} } }
 	local fontMock = {
 		Begin = function() end, End = function() end, SetTextColor = function() end,
 		GetTextWidth = function(_, text) return #text * 0.5 end,
-		Print = function(_, text, x, y) printed[#printed + 1] = { text = text, x = x, y = y } end,
+		Print = function(_, text, x, y, size) printed[#printed + 1] = { text = text, x = x, y = y, size = size } end,
 	}
 	local nothing = function() end
 	_G.widget = {}
@@ -371,7 +449,7 @@ local function startGame()
 	}
 	_G.WeaponDefNames = {}
 	_G.UnitDefs = {
-		turret({ isImmobile = false, speed = 30, buildOptions = { 2, 3, 4 } }),
+		turret({ translatedHumanName = 'Commander', isImmobile = false, speed = 30, buildOptions = { 2, 3, 4 } }),
 		turret({ translatedHumanName = 'Hungry', metalCost = 100, weapons = { { weaponDef = 1 } } }),
 		turret({ translatedHumanName = 'Frugal', metalCost = 400, weapons = { { weaponDef = 2 } } }),
 		turret({ translatedHumanName = 'Flak', weapons = { { weaponDef = 3, onlyTargets = { vtol = true } } } }),
@@ -380,12 +458,13 @@ local function startGame()
 	_G.Spring = {
 		GetViewGeometry = function() return 2560, 1440 end, GetConfigFloat = function(_, default) return default end,
 		GetMouseState = function() return mouse.x, mouse.y end, SetMouseCursor = nothing,
-		GetMyTeamID = function() return 0 end, GetMyAllyTeamID = function() return 0 end, GetTeamList = function() return { 0 } end,
+		GetMyTeamID = function() return 0 end, GetMyAllyTeamID = function() return 0 end, GetTeamList = function() return { 0, 1 } end,
+		GetModKeyState = function() return false, game.ctrl, false, false end, GetGameFrame = function() return game.frameNumber end,
+		GetTeamInfo = function(teamID) return teamID, 7 end, GetPlayerInfo = function() return 'Bob' end,
 		GetTeamRulesParam = function(_, key) return key == 'startUnit' and 1 or nil end,
-		GetTeamUnitsCounts = function() return { [1] = 1 } end, GetGroundExtremes = function() return 10, 200 end,
+		GetTeamUnitsCounts = function(teamID) return game.owned[teamID] end, GetGroundExtremes = function() return 10, 200 end,
 	}
 	dofile('Widgets/gui_unit_comparison/gui_unit_comparison.lua')
-	local game = {}
 	function game.frame()
 		_G.widget:Update(1)
 		_G.widget:DrawScreen()
@@ -404,6 +483,28 @@ local function startGame()
 			end
 		end
 		error('no text ' .. text, 2)
+	end
+	-- Points at a turret in the table and gives back the texts of its card.
+	function game.hover(name)
+		for _, item in ipairs(printed) do
+			if item.text == name then
+				mouse.x, mouse.y = item.x + 1, item.y
+			end
+		end
+		printed = {}
+		game.frame()
+		local texts = {}
+		for i, item in ipairs(printed) do
+			texts[i] = item.text
+		end
+		return table.concat(texts, '|')
+	end
+	function game.size(name)
+		for _, item in ipairs(printed) do
+			if item.text == name then
+				return item.size
+			end
+		end
 	end
 	-- The turret names shown, top to bottom.
 	function game.names()
@@ -441,6 +542,64 @@ test('the air target lists only what can shoot at aircraft', function()
 	eq(game.names(), 'Frugal Hungry', 'ground')
 	game.clickText('Air')
 	eq(game.names(), 'Flak', 'air')
+end)
+
+test('ctrl + mouse wheel over the table zooms it, and the zoom is saved', function()
+	local game = startGame()
+	game.click(1010, 1420)
+	local before = game.size('Frugal')
+	game.click(1100, 1350)
+	eq(_G.widget:MouseWheel(true), true, 'the wheel alone')
+	game.frame()
+	eq(game.size('Frugal'), before, 'does not zoom')
+	game.ctrl = true
+	eq(_G.widget:MouseWheel(true), true, 'taken from the camera')
+	game.frame()
+	eq(game.size('Frugal') > before, true, 'larger')
+	local saved = _G.widget:GetConfigData()
+	startGame()
+	_G.widget:SetConfigData(saved)
+	eq(_G.widget:GetConfigData().zoom, saved.zoom, 'kept for the next game')
+end)
+
+local function contains(text, part, message)
+	if not text:find(part, 1, true) then
+		error(string.format('%s: no "%s" in "%s"', message, part, text), 2)
+	end
+end
+
+test('the card shows the way from my units, else a teammate\'s, else the builder to get', function()
+	local game = startGame()
+	_G.UnitDefs[1].buildOptions = { 2, 5 }
+	_G.UnitDefs[5] = turret({ translatedHumanName = 'Factory', isFactory = true, buildOptions = { 6 } })
+	_G.UnitDefs[6] = turret({ translatedHumanName = 'Constructor', isImmobile = false, speed = 30, buildOptions = { 3 } })
+	game.click(1010, 1420)
+	local card = game.hover('Frugal')
+	contains(card, 'from your units', 'whose units')
+	contains(card, 'Commander|Factory|Constructor|Frugal', 'the whole way')
+
+	game.owned = { [0] = {}, [1] = { [6] = 1 } }
+	game.click(1010, 1420)
+	game.click(1010, 1420)
+	card = game.hover('Frugal')
+	contains(card, 'the units of Bob', 'whom to ask')
+	contains(card, '100 DPS: Gun|Yours do not lead to it: ask for a builder on the way|Constructor|Frugal', 'the way from the unit Bob owns')
+
+	game.owned = { [0] = {}, [1] = {} }
+	game.click(1010, 1420)
+	game.click(1010, 1420)
+	card = game.hover('Frugal')
+	contains(card, 'Nobody on your team', 'nobody leads there')
+	contains(card, 'Constructor|Frugal', 'the builder to get')
+end)
+
+test('before the game starts, the way begins at my start unit', function()
+	local game = startGame()
+	game.owned, game.frameNumber = { [0] = {}, [1] = {} }, 0
+	game.click(1010, 1420)
+	local card = game.hover('Frugal')
+	contains(card, 'from your start unit', 'nothing is owned yet')
+	contains(card, 'Commander|Frugal', 'the whole way')
 end)
 
 test('saved choices that no longer exist are dropped', function()

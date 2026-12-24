@@ -1,10 +1,11 @@
--- The button beside the top bar and the table it opens, in screen coordinates (y up). Layout and
--- hit testing are pure; the draw functions take gl and a font.
+-- The button beside the top bar, the table it opens and the card of the turret pointed at, in
+-- screen coordinates (y up). Layout and hit testing are pure; the draw functions take gl and a font.
 
 local Panel = {}
 
 local COLOR = {
 	fill = { 0.05, 0.06, 0.08, 0.88 },
+	card = { 0.05, 0.06, 0.08, 0.96 }, -- it can lie over the table
 	head = { 1, 1, 1, 0.05 },
 	hover = { 1, 1, 1, 0.10 },
 	chip = { 1, 1, 1, 0.06 },
@@ -17,6 +18,7 @@ local COLOR = {
 -- Design pixels at a 1440 px tall view.
 local SIZE = { row = 22, bar = 28, chip = 20, chipPad = 7, chipGap = 2, groupGap = 14, pad = 8, icon = 20, font = 12.5, small = 11.5, gap = 4 }
 local MAX_ROWS = 18
+local CARD = { picture = 96, step = 30, icon = 28, line = 15, title = 24, titleFont = 17, font = 13.5, small = 11.5, pad = 10, gap = 6, maxText = 340 }
 
 -- From left to right; the name takes the first `NAME_WIDTH`, every number is right-aligned.
 local NAME_WIDTH = 210
@@ -46,14 +48,14 @@ function Panel.button(free, skew, reserved, width)
 	return { left, bottom, left + width, free[4], skew = slanted and (free[4] - bottom) * skew.skewTan or 0 }
 end
 
-function Panel.scrollMax(rowCount)
-	return math.max(0, rowCount - MAX_ROWS)
-end
-
 --- @param view table { left, top, viewX, scale, rowCount, scroll, minutes, options, measure(text, size) }
 ---   options: { { id, choices = { { value, label } } } }
 function Panel.layout(view)
-	local s = view.scale
+	local designWidth = NAME_WIDTH + SIZE.pad
+	for _, column in ipairs(COLUMNS) do
+		designWidth = designWidth + column.width
+	end
+	local s = math.min(view.scale, (view.viewX - #COLUMNS) / designWidth) -- a pixel per column for rounding
 	local function px(size)
 		return floor(size * s)
 	end
@@ -61,14 +63,17 @@ function Panel.layout(view)
 	for _, column in ipairs(COLUMNS) do
 		width = width + px(column.width)
 	end
-	local shown = math.min(view.rowCount, MAX_ROWS)
+	local fitting = math.floor((view.top - px(SIZE.bar) - px(SIZE.gap)) / px(SIZE.row)) - 1 -- under the header
+	local maxRows = math.max(1, math.min(MAX_ROWS, fitting))
+	local shown = math.min(view.rowCount, maxRows)
 	local height = px(SIZE.bar) + px(SIZE.row) * (math.max(shown, 1) + 1) + px(SIZE.gap)
 	local left = math.max(0, math.min(floor(view.left), view.viewX - width))
 	local top = floor(view.top)
 	local layout = {
 		rect = { left, top - height, left + width, top },
-		font = SIZE.font * s, small = SIZE.small * s, icon = px(SIZE.icon), pad = px(SIZE.pad),
+		scale = s, font = SIZE.font * s, small = SIZE.small * s, icon = px(SIZE.icon), pad = px(SIZE.pad),
 		chips = {}, heads = {}, rows = {}, columns = {},
+		scrollMax = math.max(0, view.rowCount - maxRows),
 	}
 
 	local x = left + px(SIZE.pad)
@@ -99,7 +104,7 @@ function Panel.layout(view)
 	end
 	layout.headRect = { left, headTop - px(SIZE.row), left + width, headTop }
 
-	local scroll = math.max(0, math.min(view.scroll, Panel.scrollMax(view.rowCount)))
+	local scroll = math.max(0, math.min(view.scroll, layout.scrollMax))
 	local y = headTop - px(SIZE.row)
 	for i = 1, shown do
 		layout.rows[i] = { index = scroll + i, rect = { left, y - px(SIZE.row), left + width, y } }
@@ -114,7 +119,7 @@ function Panel.inside(rect, x, y)
 end
 
 --- What is at (x, y): { kind = 'option', id, value }, { kind = 'sort', key, hint },
---- { kind = 'row', index }, { kind = 'panel' }, or nil outside the panel.
+--- { kind = 'row', index, rect }, { kind = 'panel' }, or nil outside the panel.
 function Panel.hit(layout, x, y)
 	if not Panel.inside(layout.rect, x, y) then
 		return nil
@@ -131,7 +136,7 @@ function Panel.hit(layout, x, y)
 	end
 	for _, row in ipairs(layout.rows) do
 		if Panel.inside(row.rect, x, y) then
-			return { kind = 'row', index = row.index }
+			return { kind = 'row', index = row.index, rect = row.rect }
 		end
 	end
 	return { kind = 'panel' }
@@ -151,6 +156,8 @@ function Panel.short(value)
 	return string.format('%.2f', value)
 end
 
+Panel.EVOLVES = '  (evolves)'
+
 local function firingText(metalPerSecond, energyPerSecond)
 	local texts = {}
 	if energyPerSecond > 0 then
@@ -163,13 +170,73 @@ local function firingText(metalPerSecond, energyPerSecond)
 end
 
 --- The weapons behind a row's numbers, one line each.
-function Panel.describe(row)
+--- @return string[]
+function Panel.weaponLines(row)
 	local lines = {}
 	for _, part in ipairs(row.parts) do
 		local count = part.count > 1 and part.count .. ' x ' or ''
-		lines[#lines + 1] = string.format('%s%s: %s DPS, firing %s /s', count, part.name, Panel.short(part.dps), firingText(part.metalPerSecond, part.energyPerSecond))
+		local cost = part.metalPerSecond + part.energyPerSecond > 0 and ', ' .. firingText(part.metalPerSecond, part.energyPerSecond) .. ' /s' or ''
+		lines[#lines + 1] = string.format('%s DPS%s: %s%s', Panel.short(part.dps), cost, count, part.name)
 	end
-	return table.concat(lines, '\n')
+	return lines
+end
+
+--- The card of a turret: its picture, name and weapons, and the units that lead to it. Beside the
+--- table, or over it but clear of the row when the table leaves no room.
+--- @param view table { panel, row (rects), viewX, viewY, scale, measure(text, size), name, lines, heading, hint, steps = { { defID, name, evolves } } }
+function Panel.card(view)
+	local function px(size)
+		return floor(size * view.scale)
+	end
+	local pad, gap = px(CARD.pad), px(CARD.gap)
+	local card = { name = view.name, picture = view.steps[#view.steps].defID, titleFont = CARD.titleFont * view.scale, font = CARD.font * view.scale, small = CARD.small * view.scale, texts = {}, steps = {}, maxText = px(CARD.maxText) }
+
+	local beside, below = view.measure(view.name, card.titleFont), view.measure(view.heading, card.small)
+	for _, line in ipairs(view.lines) do
+		beside = math.max(beside, view.measure(line, card.small))
+	end
+	if view.hint then
+		below = math.max(below, view.measure(view.hint, card.small))
+	end
+	for _, step in ipairs(view.steps) do
+		below = math.max(below, px(CARD.icon) + pad + view.measure(step.name .. (step.evolves and Panel.EVOLVES or ''), card.font))
+	end
+	local textX = px(CARD.picture) + pad
+	local width = 2 * pad + floor(math.max(textX + math.min(beside, card.maxText), math.min(below, textX + card.maxText)))
+	local headHeight = math.max(px(CARD.picture), px(CARD.title) + #view.lines * px(CARD.line))
+	local height = 2 * pad + headHeight + gap + px(CARD.line) * (view.hint and 2 or 1) + gap + #view.steps * px(CARD.step)
+
+	local panel, row = view.panel, view.row
+	local left, top = panel[3] + gap, row[4]
+	if left + width > view.viewX then
+		left = panel[1] - gap - width
+	end
+	if left < 0 then
+		left = math.max(0, math.min(panel[3], view.viewX) - width)
+		top = row[2] - gap - height >= 0 and row[2] - gap or row[4] + gap + height
+	end
+	top = math.min(view.viewY, math.max(height, top))
+	card.rect = { left, top - height, left + width, top }
+
+	local x, y = left + pad, top - pad
+	card.pictureRect = { x, y - px(CARD.picture), x + px(CARD.picture), y }
+	card.title = { x = x + textX, y = y - px(CARD.title) / 2 }
+	for i, line in ipairs(view.lines) do
+		card.texts[i] = { text = line, x = x + textX, y = y - px(CARD.title) - (i - 0.5) * px(CARD.line) }
+	end
+	y = y - headHeight - gap
+	card.heading = { text = view.heading, x = x, y = y - px(CARD.line) / 2 }
+	y = y - px(CARD.line)
+	if view.hint then
+		card.texts[#card.texts + 1] = { text = view.hint, x = x, y = y - px(CARD.line) / 2 }
+		y = y - px(CARD.line)
+	end
+	y = y - gap
+	for i, step in ipairs(view.steps) do
+		local bottom = y - i * px(CARD.step)
+		card.steps[i] = { defID = step.defID, name = step.name, evolves = step.evolves, rect = { x, bottom, x + px(CARD.icon), bottom + px(CARD.icon) }, textX = x + px(CARD.icon) + pad }
+	end
+	return card
 end
 
 local function fitted(font, text, size, width)
@@ -185,6 +252,18 @@ end
 local function box(gl, rect, color)
 	gl.Color(color[1], color[2], color[3], color[4])
 	gl.Rect(rect[1], rect[2], rect[3], rect[4])
+end
+
+local function picture(gl, defID, rect)
+	gl.Texture('#' .. defID)
+	gl.TexRect(rect[1], rect[2], rect[3], rect[4])
+end
+
+local function printer(font)
+	return function(text, x, y, size, color, align)
+		font:SetTextColor(color[1], color[2], color[3], color[4])
+		font:Print(text, x, y, size, align)
+	end
 end
 
 local function cellText(row, key)
@@ -205,15 +284,11 @@ function Panel.draw(gl, font, layout, state)
 	for _, line in ipairs(layout.rows) do
 		local inset = (line.rect[4] - line.rect[2] - layout.icon) / 2
 		local x, y = line.rect[1] + layout.pad, line.rect[2] + inset
-		gl.Texture('#' .. state.rows[line.index].defID)
-		gl.TexRect(x, y, x + layout.icon, y + layout.icon)
+		picture(gl, state.rows[line.index].defID, { x, y, x + layout.icon, y + layout.icon })
 	end
 	gl.Texture(false)
 
-	local function print(text, x, y, size, color, align)
-		font:SetTextColor(color[1], color[2], color[3], color[4])
-		font:Print(text, x, y, size, align)
-	end
+	local print = printer(font)
 	font:Begin()
 	for _, chip in ipairs(layout.chips) do
 		local on = state.chosen[chip.id] == chip.value
@@ -255,6 +330,30 @@ function Panel.drawHover(gl, layout, target)
 		end
 	end
 	gl.Color(1, 1, 1, 1)
+end
+
+--- @param card table Panel.card result
+function Panel.drawCard(gl, font, card)
+	box(gl, card.rect, COLOR.card)
+	gl.Color(1, 1, 1, 1)
+	picture(gl, card.picture, card.pictureRect)
+	for _, step in ipairs(card.steps) do
+		picture(gl, step.defID, step.rect)
+	end
+	gl.Texture(false)
+
+	local print = printer(font)
+	font:Begin()
+	print(fitted(font, card.name, card.titleFont, card.maxText), card.title.x, card.title.y, card.titleFont, COLOR.text, 'vo')
+	print(card.heading.text, card.heading.x, card.heading.y, card.small, COLOR.accent, 'vo')
+	for _, line in ipairs(card.texts) do
+		print(fitted(font, line.text, card.small, card.maxText), line.x, line.y, card.small, COLOR.quiet, 'vo')
+	end
+	for _, step in ipairs(card.steps) do
+		local name = fitted(font, step.name, card.font, card.maxText) .. (step.evolves and Panel.EVOLVES or '')
+		print(name, step.textX, (step.rect[2] + step.rect[4]) / 2, card.font, COLOR.text, 'vo')
+	end
+	font:End()
 end
 
 --- @param element function WG.FlowUI.Draw.Element

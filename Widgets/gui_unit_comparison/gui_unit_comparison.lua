@@ -13,7 +13,8 @@ function widget:GetInfo()
 end
 
 -- The widget wires the modules to the game. What is measured lives in include/: metrics (damage and
--- cost of one turret), catalog (which turrets and targets) and panel (button and table).
+-- cost of one turret), catalog (which turrets and targets, and the way to them) and panel (button,
+-- table and card).
 -- include() hands the module this widget's environment; BAR's sandbox runs a VFS.Include without
 -- one in an empty environment.
 local INCLUDE = 'Widgets/gui_unit_comparison/include/'
@@ -32,9 +33,11 @@ local LABEL_HEIGHT = 0.36 -- of the button's height
 local CONVERTER_PANEL_WIDTH = 72 -- gui_converter_usage.lua, which takes the start of the free area
 local PLACE_SECONDS = 0.5 -- how often the button checks whether the top bar moved
 local WHEEL_ROWS = 3
+local ZOOM_STEP, ZOOM_MIN, ZOOM_MAX = 1.1, 0.7, 2.5
 
 local chosen = { target = 'swarm', minutes = 10, scope = 'mine' }
 local sortKey, descending = 'total', false
+local zoom = 1
 local HIGH_FIRST = { dps = true, range = true }
 
 local OPTIONS = {
@@ -56,9 +59,10 @@ local layout
 local rows, note = {}, ''
 local scroll = 0
 local stale = true -- the open table has to be laid out and drawn again
-local lists = {} -- display lists: button, buttonBlur, panel
-local rowTip = {} -- the hovered row's tooltip: { row, text }
-local targets, hasWater -- worked out when the table first opens
+local lists = {} -- display lists: button, buttonBlur, panel, card
+local cardRow -- the row whose card is shown
+local targets, techTree, hasWater -- worked out when the table first opens
+local routes = {} -- the ways from the units owned now: { mine, team }, each { ways, owners }
 local sincePlaced = PLACE_SECONDS
 
 local function replaceList(key, draw, ...)
@@ -77,19 +81,59 @@ local function enemy()
 	return gametype.IsRaptors() and 'raptors' or gametype.IsScavengers() and 'scavengers' or nil
 end
 
--- Where the tech trees start: the start units of the teams and every builder they own.
-local function builderRoots()
-	local teams = chosen.scope == 'team' and Spring.GetTeamList(Spring.GetMyAllyTeamID()) or { Spring.GetMyTeamID() }
-	local roots = {}
-	for _, teamID in ipairs(teams) do
-		roots[#roots + 1] = tonumber(spGetTeamRulesParam(teamID, 'startUnit'))
-		for defID in pairs(Spring.GetTeamUnitsCounts(teamID) or {}) do
-			if UnitDefs[defID] and #UnitDefs[defID].buildOptions > 0 then
-				roots[#roots + 1] = defID
-			end
+-- Where the tech trees of the teams start: every builder they own and, if asked, their start units.
+-- Also which team owns each of them.
+local function builderRoots(teams, withStartUnits)
+	local roots, owners = {}, {}
+	local function add(defID, teamID)
+		if techTree[defID] and #techTree[defID].builds > 0 and not owners[defID] then
+			roots[#roots + 1] = defID
+			owners[defID] = teamID
 		end
 	end
-	return roots
+	for _, teamID in ipairs(teams) do
+		add(withStartUnits and tonumber(spGetTeamRulesParam(teamID, 'startUnit')), teamID)
+		for defID in pairs(Spring.GetTeamUnitsCounts(teamID) or {}) do
+			add(defID, teamID)
+		end
+	end
+	return roots, owners
+end
+
+local function teamsIn(scope)
+	return scope == 'team' and Spring.GetTeamList(Spring.GetMyAllyTeamID()) or { Spring.GetMyTeamID() }
+end
+
+-- Before the game starts nobody owns a unit yet, so the start units count.
+local function routesFrom(scope)
+	if not routes[scope] then
+		local roots, owners = builderRoots(teamsIn(scope), Spring.GetGameFrame() < 1)
+		routes[scope] = { ways = Catalog.routes(techTree, roots), owners = owners }
+	end
+	return routes[scope]
+end
+
+local function playerName(teamID)
+	local _, leader, _, isAI = Spring.GetTeamInfo(teamID, false)
+	if isAI then
+		return 'your AI teammate'
+	end
+	return WG.playernames and WG.playernames.getPlayername(leader) or Spring.GetPlayerInfo(leader, false) or 'a teammate'
+end
+
+-- The way to a turret from my units, else from a teammate's, else from the unit to get for it.
+-- Returns the steps, a heading and a hint.
+local function wayTo(defID)
+	local path = Catalog.path(routesFrom('mine').ways, defID)
+	if path then
+		return path, Spring.GetGameFrame() < 1 and 'Shortest way from your start unit' or 'Shortest way from your units'
+	end
+	local team = routesFrom('team')
+	path = Catalog.path(team.ways, defID)
+	if path then -- from a teammate's unit, as mine do not lead there
+		return path, 'Shortest way from the units of ' .. playerName(team.owners[path[1].defID]), 'Yours do not lead to it: ask for a builder on the way'
+	end
+	return Catalog.lastStep(techTree, defID), 'Nobody on your team has a unit that leads to it', 'The cheapest unit that builds it:'
 end
 
 local function teamConverterEfficiency()
@@ -101,6 +145,7 @@ local function refreshRows()
 	if not targets then
 		hasWater = Spring.GetGroundExtremes() < 0
 		targets = Catalog.targets(UnitDefs, Game.armorTypes, enemy())
+		techTree = Catalog.techTree(UnitDefs, UnitDefNames, hasWater)
 	end
 	local target = targets[chosen.target] or targets.swarm
 	local env = {
@@ -109,10 +154,11 @@ local function refreshRows()
 			return getFiringCycle(weaponDef, weaponDef.reload)
 		end,
 	}
-	local reachable = Catalog.reachable(UnitDefs, UnitDefNames, builderRoots())
+	local roots = builderRoots(teamsIn(chosen.scope), true)
+	local reachable = Catalog.routes(techTree, roots)
 	local energyPerMetal = Catalog.energyPerMetal(teamConverterEfficiency(), UnitDefs, reachable)
 	rows = Catalog.rows({
-		unitDefs = UnitDefs, reachable = reachable, hasWater = hasWater,
+		unitDefs = UnitDefs, reachable = reachable,
 		energyPerMetal = energyPerMetal, seconds = chosen.minutes * 60, costPerDps = Metrics.costPerDps,
 		measure = function(unitDef)
 			return Metrics.measure(env, unitDef, target)
@@ -122,6 +168,7 @@ local function refreshRows()
 	note = string.format('1 M = %.0f E', energyPerMetal)
 	scroll = 0
 	stale = true
+	routes = {}
 end
 
 -- The boss is offered only in games that have one.
@@ -187,15 +234,41 @@ local function placeButton()
 		end
 	end
 	if WG.tooltip then
-		WG.tooltip.AddTooltip(NAME, button, 'Compare the turrets you can build', nil, LABEL)
+		WG.tooltip.AddTooltip(NAME, button, 'Compare the turrets you can build.\nCtrl + mouse wheel over the table zooms it.', nil, LABEL)
 	end
+end
+
+local function hideCard()
+	if cardRow and WG.guishader then
+		WG.guishader.RemoveRect(NAME .. '_card')
+	end
+	cardRow = nil
+end
+
+local function showCard(target)
+	local row = rows[target.index]
+	if row ~= cardRow then
+		cardRow = row
+		local steps, heading, hint = wayTo(row.defID)
+		local card = Panel.card({
+			panel = layout.rect, row = target.rect, viewX = viewX, viewY = viewY, scale = layout.scale, measure = measureText,
+			name = row.name, lines = Panel.weaponLines(row), heading = heading, hint = hint, steps = steps,
+		})
+		replaceList('card', Panel.drawCard, gl, font, card)
+		if WG.guishader then
+			local rect = card.rect
+			WG.guishader.InsertRect(rect[1], rect[2], rect[3], rect[4], NAME .. '_card')
+		end
+	end
+	glCallList(lists.card)
 end
 
 local function redrawPanel()
 	stale = false
+	hideCard()
 	layout = Panel.layout({
 		left = button[1] - button.skew, top = button[2] - WG.FlowUI.elementMargin, viewX = viewX,
-		scale = viewY / 1440 * Spring.GetConfigFloat('ui_scale', 1),
+		scale = viewY / 1440 * Spring.GetConfigFloat('ui_scale', 1) * zoom,
 		rowCount = #rows, scroll = scroll, minutes = chosen.minutes, options = offeredOptions(), measure = measureText,
 	})
 	local shown = targets[chosen.target] and chosen or { target = 'swarm', minutes = chosen.minutes, scope = chosen.scope }
@@ -213,7 +286,10 @@ local function setOpen(open)
 	drawButton()
 	if open then
 		refreshRows()
-	elseif WG.guishader then
+		return
+	end
+	hideCard()
+	if WG.guishader then
 		WG.guishader.RemoveRect(NAME)
 	end
 end
@@ -222,13 +298,7 @@ local function showTooltip(target)
 	if not WG.tooltip then
 		return
 	end
-	if target.kind == 'row' then
-		local row = rows[target.index]
-		if rowTip.row ~= row then
-			rowTip = { row = row, text = Panel.describe(row) }
-		end
-		WG.tooltip.ShowTooltip(NAME .. '_table', rowTip.text, nil, nil, row.name)
-	elseif target.kind == 'sort' then
+	if target.kind == 'sort' then
 		WG.tooltip.ShowTooltip(NAME .. '_table', target.hint)
 	elseif target.kind == 'option' then
 		WG.tooltip.ShowTooltip(NAME .. '_table', OPTION_HINTS[target.id])
@@ -257,6 +327,9 @@ function widget:Update(dt)
 	end
 	sincePlaced = 0
 	placeButton()
+	if isOpen then
+		routes = {} -- units come and go
+	end
 end
 
 function widget:DrawScreen()
@@ -277,6 +350,11 @@ function widget:DrawScreen()
 		Panel.drawHover(gl, layout, target)
 		Spring.SetMouseCursor('cursornormal')
 		showTooltip(target)
+	end
+	if target and target.kind == 'row' then
+		showCard(target)
+	else
+		hideCard()
 	end
 end
 
@@ -322,7 +400,13 @@ function widget:MouseWheel(up)
 	if not Panel.inside(layout.rect, x, y) then
 		return false
 	end
-	local wanted = math.max(0, math.min(Panel.scrollMax(#rows), scroll + (up and -WHEEL_ROWS or WHEEL_ROWS)))
+	local _, ctrl = Spring.GetModKeyState()
+	if ctrl then
+		zoom = math.max(ZOOM_MIN, math.min(ZOOM_MAX, up and zoom * ZOOM_STEP or zoom / ZOOM_STEP))
+		stale = true
+		return true
+	end
+	local wanted = math.max(0, math.min(layout.scrollMax, scroll + (up and -WHEEL_ROWS or WHEEL_ROWS)))
 	stale = stale or wanted ~= scroll
 	scroll = wanted
 	return true
@@ -332,6 +416,7 @@ function widget:Shutdown()
 	if WG.guishader then
 		WG.guishader.RemoveDlist(NAME .. '_button')
 		WG.guishader.RemoveRect(NAME)
+		WG.guishader.RemoveRect(NAME .. '_card')
 	end
 	if WG.tooltip then
 		WG.tooltip.RemoveTooltip(NAME)
@@ -342,7 +427,7 @@ function widget:Shutdown()
 end
 
 function widget:GetConfigData()
-	return { chosen = chosen, sortKey = sortKey, descending = descending }
+	return { chosen = chosen, sortKey = sortKey, descending = descending, zoom = zoom }
 end
 
 function widget:SetConfigData(data)
@@ -355,4 +440,5 @@ function widget:SetConfigData(data)
 	end
 	sortKey = data.sortKey or sortKey
 	descending = data.descending == true
+	zoom = data.zoom or zoom
 end
