@@ -446,6 +446,47 @@ test('the most efficient family owned is extended, however much more went into a
   UnitDefs[7], UnitDefs[8], UnitDefs[10], UnitDefs[12] = nil, nil, nil, nil
 end)
 
+test('nothing is placed or suggested past a unit limit, and a full family gives way to the next best', function()
+  UnitDefs[7] = unitDef({name = 'armfus', energyMake = 1000, canMove = false, xsize = 6, zsize = 6})
+  UnitDefs[12] = unitDef({name = 'armwin', energyMake = 10, canMove = false})
+  UnitDefs[10] = unitDef({buildOptions = {7, 12}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
+  -- three fusions with two holes, two wind turbines with one; the shortfall calls for five fusions
+  local function place(limit, queue)
+    UnitDefs[7].maxThisUnit = limit
+    initialize({110, 111}, {[110] = 10, [111] = 10, [701] = 7, [702] = 7, [703] = 7, [721] = 12, [722] = 12})
+    state.teamUnitsByDefs = {701, 702, 703, 721, 722}
+    for _, unitID in ipairs(state.teamUnitsByDefs) do
+      state.health[unitID] = {health = 100, maxHealth = 100, build = 1}
+    end
+    state.positions = {[110] = {0, 0, 0}, [111] = {0, 0, 0}, [701] = {1000, 0, 1000}, [702] = {1096, 0, 1000}, [703] = {1192, 0, 1000}, [721] = {100, 0, 0}, [722] = {164, 0, 0}}
+    state.openSpots = {['1048,1000'] = true, ['1144,1000'] = true, ['132,0'] = true}
+    state.teamResources.metal = {100000, 100000, 0, 100, 0, 0, 0, 0}
+    state.teamResources.energy = {10, 1000, 5000, 100, 100, 0, 0, 0}
+    -- ordered as a group, both builders hold the same order
+    state.commands = {[110] = queue, [111] = queue}
+    state.selectedUnits = {}
+    api.refreshSelectedUnits()
+    state.orders = {}
+    api.placeForNeeds(100, STARVED_ENERGY)
+    local placed = {}
+    for i, order in ipairs(state.orders) do placed[i] = order.params[2] end
+    return table.concat(placed, ',')
+  end
+  local oneQueued = {{id = -7, params = {5000, 0, 5000, 0}, tag = 1}}
+
+  assertEqual(place(32000), '-7,-7', 'no limit in the way: both holes')
+  assertEqual(place(4), '-7', 'room for one more: one hole')
+  assertEqual(place(5, oneQueued), '-7', 'the one queued takes a place, once for the whole group')
+  assertEqual(place(4, oneQueued), '', 'the last place is queued: nothing is ordered')
+  assertEqual(#api.hints():list(), 0, 'nor suggested')
+  assertEqual(place(3), '-12', 'at the limit: the next best family')
+
+  state.orders = nil
+  state.lastOrder = nil
+  resetScenario()
+  UnitDefs[7], UnitDefs[10], UnitDefs[12] = nil, nil, nil
+end)
+
 test('a round places as many buildings as the shortfall calls for, each on its own spot', function()
   UnitDefs[7] = unitDef({name = 'corfus', energyMake = 100, canMove = false, xsize = 6, zsize = 6})
   UnitDefs[10] = unitDef({buildOptions = {7}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'corck'})

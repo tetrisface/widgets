@@ -96,9 +96,33 @@ function Placement:batchSize(ecoType, unitDef, eco, drains)
   return math.max(1, math.min(PLACE_BATCH_MAX, affordable, math.ceil(shortfall / perBuilding)))
 end
 
+-- How many more of the def the team may own. The engine starts none past maxThisUnit, frames included,
+-- and counts each faction's and the scavengers' version on its own.
+function Placement:roomFor(unitDefID)
+  local owned = self.engine.GetTeamUnitDefCount(self.context.teamId, unitDefID) or 0
+  return self.context.unitDefs[unitDefID].maxThisUnit - owned
+end
+
+-- True when the unit limit is all that keeps the team's builders from placing the family.
+function Placement:isFull(family)
+  local isPlaceable = false
+  for _, builder in self.context.roster:iterate() do
+    local byFamily = self.context.defs.placeableByBuilderDef[builder.defID]
+    local unitDefID = byFamily and byFamily[family]
+    if unitDefID then
+      if self:roomFor(unitDefID) > 0 then
+        return false
+      end
+      isPlaceable = true
+    end
+  end
+  return isPlaceable
+end
+
 -- The most efficient family the player owns, a frame counting as owned: nothing less efficient is
 -- extended once something better is built, so the base fills with the best eco there is, not
--- with what was spammed early. What was put into a family (units x cost) only breaks a tie.
+-- with what was spammed early. Only a family at its unit limit gives way to the next best. What was
+-- put into a family (units x cost) only breaks a tie.
 function Placement:bestFamily(ecoType)
   local defs, unitDefs = self.context.defs, self.context.unitDefs
   local best, bestEfficiency, bestInvestment = nil, 0, 0
@@ -110,7 +134,7 @@ function Placement:bestFamily(ecoType)
       end
       local efficiency = defs.familyEfficiency[family]
       local isBetter = efficiency > bestEfficiency or (efficiency == bestEfficiency and investment > bestInvestment)
-      if investment > 0 and (not best or isBetter) then
+      if investment > 0 and (not best or isBetter) and not self:isFull(family) then
         best, bestEfficiency, bestInvestment = family, efficiency, investment
       end
     end
@@ -189,6 +213,9 @@ function Placement:placementDefFor(builder, family, frame, pass)
   local byFamily = builder.def.canMove and context.defs.placeableByBuilderDef[builder.defID]
   local unitDefID = byFamily and byFamily[family]
   if not unitDefID or context.isSelected(builder.id) or not context.allowOrder(builder.id, frame) then
+    return
+  end
+  if self:roomFor(unitDefID) <= 0 then
     return
   end
   -- no queue: the builder died since the last roster rescan
@@ -308,6 +335,19 @@ local function overlapsAny(footprints, x, z, halfX, halfZ)
   return false
 end
 
+-- How many of the def are queued: builders ordered as a group all hold the same order, counted once.
+local function countQueued(queued, unitDefID)
+  local isCounted, count = {}, 0
+  for _, footprint in ipairs(queued) do
+    local key = footprintKey(footprint.x, footprint.z)
+    if footprint.unitDefID == unitDefID and not isCounted[key] then
+      isCounted[key] = true
+      count = count + 1
+    end
+  end
+  return count
+end
+
 -- Up to `count` open spots as {x, y, z, facing, halfX, halfZ}, each touching a member or a spot
 -- chosen before it, none overlapping another or a queued building. With keepOutline only holes
 -- inside the cluster's outline (the rectangle its members span) count: that outline is the
@@ -381,6 +421,11 @@ function Placement:placeOne(ecoType, frame, eco, pass)
   end
   -- read the queues only now that a builder is found: it is the costly part of a round
   local queued = self:queuedFootprints()
+  wanted = math.min(wanted, self:roomFor(unitDefID) - countQueued(queued, unitDefID))
+  if wanted <= 0 then
+    self.lastFrame[ecoType] = frame
+    return report('noplace_limit')
+  end
   local clusters = Placement.clusters(self:withQueuedAnchors(anchors, family, queued))
   local spots = {}
   for _, cluster in ipairs(clusters) do

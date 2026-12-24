@@ -69,6 +69,7 @@ local function unitDef(overrides)
     isBuilding = false,
     isFactory = false,
     makesMetal = 0,
+    maxThisUnit = 32000,
     metalMake = 0,
     metalCost = 100,
     onOffable = false,
