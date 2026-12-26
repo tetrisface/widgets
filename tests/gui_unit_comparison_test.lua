@@ -47,7 +47,7 @@ end
 
 local function weapon(fields)
 	return merged({
-		type = 'Cannon', description = 'Gun', range = 500, reload = 1, salvoSize = 1, projectiles = 1, stockpile = false,
+		type = 'Cannon', description = 'Gun', range = 500, sprayAngle = 0, accuracy = 0, damageAreaOfEffect = 0, edgeEffectiveness = 0.5, impactOnly = false, noExplode = false, reload = 1, salvoSize = 1, projectiles = 1, stockpile = false,
 		stockpileTime = 0, metalCost = 0, energyCost = 0, paralyzer = false, interceptor = 0,
 		damages = { [0] = 100, 100, 100, 100 }, customParams = {},
 	}, fields)
@@ -57,6 +57,7 @@ local function turret(fields)
 	return merged({
 		name = 'turret', translatedHumanName = 'Turret', isImmobile = true, isFactory = false, canKamikaze = false, canFly = false, speed = 0,
 		metalCost = 100, energyCost = 0, metalUpkeep = 0, energyUpkeep = 0, minWaterDepth = -5000, armorType = 0,
+		health = 100, xsize = 2, collisionVolume = { scaleX = 0, scaleY = 0, scaleZ = 0 },
 		weapons = {}, buildOptions = {}, customParams = {}, modCategories = { notair = true },
 	}, fields)
 end
@@ -180,6 +181,79 @@ test('torpedoes deal nothing on a map without water', function()
 	near(measure(armed(1), defs, GROUND, { hasWater = true }).dps, 100, 'wet')
 end)
 
+print('Effective damage')
+
+-- Raptors of 100 health, one per 100 x 100 elmos.
+local function crowd(fields)
+	return { armor = 0, categories = { notair = true }, bodyRadius = 20, density = 1e-4, healths = merged({ 100 }, fields) }
+end
+
+local function effective(weaponFields, target)
+	return measure(armed(1), { weapon(weaponFields) }, target or crowd()).effective
+end
+
+test('small shots that all hit are as effective as on paper', function()
+	near(effective({ damages = { [0] = 50 } }), 50, '2 hits per raptor')
+end)
+
+test('damage beyond the health of the target is lost', function()
+	near(effective({ damages = { [0] = 5000 } }), 100, 'one raptor per shot')
+	near(effective({ damages = { [0] = 60 } }), 50, '120 for 100 health')
+	near(effective({ damages = { [0] = 5000 } }, crowd({ 100, 10000 })), (10 + 100) / (1 / 10 + 2 / 100), 'the mix of health decides')
+end)
+
+test('a piercing shot keeps what is left for the raptors behind', function()
+	local plain, piercing = { damages = { [0] = 5000 } }, { damages = { [0] = 5000 }, customParams = { overpenetrate = '1' }, impactOnly = true, noExplode = true }
+	eq(effective(piercing) > 1.4 * effective(plain), true, 'more than one raptor')
+	near(effective(merged(piercing, { damages = { [0] = 100 } })), 100, 'never more than its damage')
+end)
+
+test('a blast counts every raptor it reaches', function()
+	local small, large = effective({ damageAreaOfEffect = 60 }), effective({ damageAreaOfEffect = 200 })
+	eq(small > 100, true, 'more than its target')
+	eq(large > 2 * small, true, 'and grows with the radius')
+	eq(effective({ damageAreaOfEffect = 200, impactOnly = true }), effective({}), 'without a blast it has one target')
+end)
+
+test('spread misses the target, more so at long range', function()
+	local pellets = { damages = { [0] = 12.5 }, projectiles = 8, sprayAngle = 0.1 }
+	local near_, far = effective(merged({ range = 100 }, pellets)), effective(merged({ range = 1500 }, pellets))
+	near(near_, 100, 'every pellet hits at close range')
+	eq(far < 75, true, 'many miss at long range')
+end)
+
+test('a beam fades with distance and deals its damage frame by frame', function()
+	local beam = { type = 'BeamLaser', minIntensity = 0, beamtime = 0.01, beamburst = false, damages = { [0] = 80 } }
+	near(effective(beam, crowd({ 50 })), 50, '62.5% at 75% of the range')
+	near(effective(merged(beam, { minIntensity = 1 }), crowd({ 80 })), 80, 'unless the weapon says otherwise')
+	near(effective(merged(beam, { damages = { [0] = 1000 } })), 100, 'a flash loses what one raptor cannot take')
+	near(effective(merged(beam, { beamtime = 1 })), 1000, 'a long beam goes on to the next raptor')
+end)
+
+test('a weapon that others outrange has nobody in reach for most of a fight', function()
+	local far = effective({ range = 500 }, merged(crowd(), { reach = 500 }))
+	near(far, 100, 'always busy')
+	near(effective({ range = 800 }, merged(crowd(), { reach = 500 })), 100, 'reaching further adds no time')
+	eq(effective({ range = 250 }, merged(crowd(), { reach = 500 })) < far / 8, true, 'half the range, far less than half the time')
+end)
+
+test('a weapon pays for its shots only while it has somebody in reach', function()
+	local target = merged(crowd(), { reach = 500 })
+	local gun = measure(merged(armed(1), { energyUpkeep = 5 }), { weapon({ range = 250, energyCost = 100 }) }, target)
+	near(gun.energyPerSecond, 5 + 100 * gun.effective / gun.dps, 'the share of its damage, and upkeep all the time')
+end)
+
+test('burning ground hurts every raptor that stands in it', function()
+	local burn = { damages = { [0] = 50 }, customParams = { area_onhit_damage = '50', area_onhit_time = '1', area_onhit_range = '100' } }
+	eq(effective(burn) > 50 + 2 * 50, true, 'more than one unit burns')
+end)
+
+test('a lone boss takes no splash and loses nothing to overkill', function()
+	local boss = { armor = 0, categories = {}, single = true, bodyRadius = 70 }
+	near(effective({ damages = { [0] = 5000 }, damageAreaOfEffect = 200 }, boss), 5000, 'all of it lands')
+	eq(effective({ sprayAngle = 0.3, range = 1500 }, boss) < 50, true, 'a wide spread still misses')
+end)
+
 print('Firing cost')
 
 test('a shot is paid once per salvo, not per projectile', function()
@@ -210,8 +284,8 @@ end)
 print('Cost per DPS')
 
 test('firing cost can turn the ranking around', function()
-	local cheap = { dps = 100, metal = 100, energy = 0, metalPerSecond = 0, energyPerSecond = 700 }
-	local frugal = { dps = 100, metal = 400, energy = 7000, metalPerSecond = 0, energyPerSecond = 0 }
+	local cheap = { effective = 100, metal = 100, energy = 0, metalPerSecond = 0, energyPerSecond = 700 }
+	local frugal = { effective = 100, metal = 400, energy = 7000, metalPerSecond = 0, energyPerSecond = 0 }
 	local cheapUpfront, cheapTotal = Metrics.costPerDps(cheap, 70, 60)
 	local frugalUpfront, frugalTotal = Metrics.costPerDps(frugal, 70, 60)
 	near(cheapUpfront, 1, 'upfront leaves firing out')
@@ -300,7 +374,7 @@ test('targets take armour and categories from the enemy\'s own defs', function()
 		return turret(merged({ isImmobile = false, speed = 60, armorType = armorType, customParams = { israptor = '1' }, modCategories = { notair = true, r = true } }, fields))
 	end
 	local defs = {
-		raptor(0), raptor(2), raptor(2), raptor(3),
+		raptor(0), raptor(2, { health = 5000 }), raptor(2, { collisionVolume = { scaleX = 40, scaleY = 20, scaleZ = 60 } }), raptor(3, { health = 1e6 }),
 		raptor(1, { canFly = true, modCategories = { vtol = true } }),
 		turret({ isImmobile = false, speed = 60, armorType = 0 }),
 	}
@@ -308,6 +382,8 @@ test('targets take armour and categories from the enemy\'s own defs', function()
 	eq(targets.swarm.armor, 2, 'the armour most raptors on the ground have')
 	eq(targets.boss.armor, 3, 'queen')
 	eq(targets.boss.single, true, 'the queen is one unit')
+	eq(table.concat(targets.swarm.healths, ' '), '100 5000 100', 'the health of each kind, without the queen')
+	near(targets.swarm.bodyRadius, (8 + 8 + 25) / 3, 'the footprint stands in for a missing volume')
 	eq(targets.air.armor, 1, 'air')
 	eq(targets.air.categories.vtol, true, 'air categories')
 	eq(Catalog.targets(defs, ARMOR, nil).boss, nil, 'no boss outside raptor and scav games')
@@ -330,7 +406,7 @@ test('rows drop turrets without damage and sort the cheapest DPS first', functio
 		unitDefs = defs, reachable = { {}, {}, {} }, energyPerMetal = 70, seconds = 600,
 		costPerDps = Metrics.costPerDps,
 		measure = function(unitDef)
-			return { dps = dps[unitDef], range = 1, metal = unitDef.metalCost, energy = 0, metalPerSecond = 0, energyPerSecond = 0, parts = {} }
+			return { dps = dps[unitDef], effective = dps[unitDef], range = 1, metal = unitDef.metalCost, energy = 0, metalPerSecond = 0, energyPerSecond = 0, parts = {} }
 		end,
 	})
 	eq(#rows, 2, 'the turret without damage is left out')
@@ -583,7 +659,7 @@ test('the card shows the way from my units, else a teammate\'s, else the builder
 	game.click(1010, 1420)
 	card = game.hover('Frugal')
 	contains(card, 'the units of Bob', 'whom to ask')
-	contains(card, '100 DPS: Gun|Yours do not lead to it: ask for a builder on the way|Constructor|Frugal', 'the way from the unit Bob owns')
+	contains(card, '100 DPS, 100 effective: Gun|Yours do not lead to it: ask for a builder on the way|Constructor|Frugal', 'the way from the unit Bob owns')
 
 	game.owned = { [0] = {}, [1] = {} }
 	game.click(1010, 1420)

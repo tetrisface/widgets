@@ -101,23 +101,33 @@ end
 
 local ENEMY_PARAM = { raptors = 'israptor', scavengers = 'isscavenger' }
 local BOSS_ARMOR = { raptors = 'raptorqueen', scavengers = 'scavboss' }
+local CROWD_DENSITY = 2e-5 -- enemies per square elmo around the unit that is shot at, measured in raptor games
+
+-- Half the width of the body that shots hit. Units without a volume of their own show no size.
+local function bodyRadius(unitDef)
+	local volume = unitDef.collisionVolume
+	return math.max((volume.scaleX + volume.scaleZ) / 4, unitDef.xsize * 4)
+end
 
 -- A target like most of the units that match: the armour type they share most, with the
--- categories of the first of them.
+-- categories of the first of them, the health of each and their mean size.
 local function commonTarget(unitDefs, matches)
 	local counts, first, best = {}, {}, nil
+	local healths, radii = {}, 0
 	for defID = 1, #unitDefs do
 		local unitDef = unitDefs[defID]
 		if matches(unitDef) then
 			local armor = unitDef.armorType
 			counts[armor] = (counts[armor] or 0) + 1
 			first[armor] = first[armor] or unitDef
+			healths[#healths + 1] = unitDef.health
+			radii = radii + bodyRadius(unitDef)
 			if not best or counts[armor] > counts[best] then
 				best = armor
 			end
 		end
 	end
-	return best and { armor = best, categories = first[best].modCategories }
+	return best and { armor = best, categories = first[best].modCategories, bodyRadius = radii / #healths, healths = healths, density = CROWD_DENSITY }
 end
 
 --- What the turrets are measured against.
@@ -134,7 +144,7 @@ function Catalog.targets(unitDefs, armorTypes, enemy)
 		return not unitDef.isImmobile and unitDef.armorType == bossArmor
 	end) or nil
 	if boss then
-		boss.single = true
+		boss.single, boss.healths, boss.density = true, nil, nil
 	end
 	return {
 		swarm = commonTarget(unitDefs, function(unitDef)
@@ -145,6 +155,20 @@ function Catalog.targets(unitDefs, armorTypes, enemy)
 		end) or { armor = armorTypes.vtol or 0, categories = { vtol = true } },
 		boss = boss,
 	}
+end
+
+--- The range that half of the turrets reach: a wave that comes closer has met their fire already.
+--- @param measure function(unitDef) -> Metrics.measure result
+function Catalog.medianRange(unitDefs, tree, measure)
+	local ranges = {}
+	for defID = 1, #unitDefs do
+		local measured = tree[defID].buildable and Catalog.isTurret(unitDefs[defID]) and measure(unitDefs[defID])
+		if measured and measured.dps >= MIN_DPS then
+			ranges[#ranges + 1] = measured.range
+		end
+	end
+	table.sort(ranges)
+	return ranges[math.ceil(#ranges / 2)]
 end
 
 --- The energy that makes one metal: in the team's running converters, else in the cheapest
@@ -180,6 +204,7 @@ function Catalog.rows(input)
 				metal = measured.metal,
 				energy = measured.energy,
 				dps = measured.dps,
+				effective = measured.effective,
 				range = measured.range,
 				firing = measured.metalPerSecond + measured.energyPerSecond / input.energyPerMetal,
 				metalPerSecond = measured.metalPerSecond,

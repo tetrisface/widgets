@@ -25,11 +25,12 @@ local NAME_WIDTH = 210
 local COLUMNS = {
 	{ key = 'metal', width = 58, label = 'Metal', hint = 'Metal to build it (with its first drones)' },
 	{ key = 'energy', width = 58, label = 'Energy', hint = 'Energy to build it (with its first drones)' },
-	{ key = 'dps', width = 58, label = 'DPS', hint = 'Damage per second to the chosen target when every shot hits.\nSplash on the units around it is not counted.' },
+	{ key = 'dps', width = 58, label = 'DPS', hint = 'Damage per second on paper: every shot hits one unit that never dies.' },
+	{ key = 'effective', width = 92, label = 'Effective DPS', hint = 'Damage per second that counts in a fight with a crowd, estimated.\nLess for short range (others kill the wave first), spread and overkill.\nMore for blasts, fire and piercing shots that hit several.' },
 	{ key = 'range', width = 56, label = 'Range', hint = 'Longest range of the weapons that hurt the target' },
-	{ key = 'firing', width = 104, label = 'Firing /s', hint = 'Energy and metal per second while it fires, with upkeep' },
-	{ key = 'upfront', width = 84, label = 'Build / DPS', hint = 'Build cost per point of DPS, in metal.\nEnergy is priced by your converters. Lower is better.' },
-	{ key = 'total', width = 104, label = '+ %d min firing', hint = 'Build cost plus the chosen time of non-stop firing, per point of DPS, in metal.\nLower is better.' },
+	{ key = 'firing', width = 104, label = 'Firing /s', hint = 'Energy and metal per second in a fight, with upkeep.\nLess for short range, as it fires only while somebody is in reach.' },
+	{ key = 'upfront', width = 84, label = 'Build / DPS', hint = 'Build cost per point of effective DPS, in metal.\nEnergy is priced by your converters. Lower is better.' },
+	{ key = 'total', width = 104, label = '+ %d min fight', hint = 'Build cost plus the firing cost of a fight this long, per point of effective DPS, in metal.\nLower is better.' },
 }
 
 local function floor(value)
@@ -176,7 +177,7 @@ function Panel.weaponLines(row)
 	for _, part in ipairs(row.parts) do
 		local count = part.count > 1 and part.count .. ' x ' or ''
 		local cost = part.metalPerSecond + part.energyPerSecond > 0 and ', ' .. firingText(part.metalPerSecond, part.energyPerSecond) .. ' /s' or ''
-		lines[#lines + 1] = string.format('%s DPS%s: %s%s', Panel.short(part.dps), cost, count, part.name)
+		lines[#lines + 1] = string.format('%s DPS, %s effective%s: %s%s', Panel.short(part.dps), Panel.short(part.effective), cost, count, part.name)
 	end
 	return lines
 end

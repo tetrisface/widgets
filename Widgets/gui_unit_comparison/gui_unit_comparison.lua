@@ -3,7 +3,7 @@
 function widget:GetInfo()
 	return {
 		name = 'Unit Comparison',
-		desc = 'A button beside the top bar opens a table of the turrets you can build, by cost per DPS: the build cost alone, and with the cost of firing. Reads the live unit defs, so tweak mods count.',
+		desc = 'A button beside the top bar opens a table of the turrets you can build, by cost per effective DPS: the build cost alone, and with the cost of firing. Reads the live unit defs, so tweak mods count.',
 		author = 'tetrisface',
 		date = '2026',
 		license = 'GNU GPL, v2 or later',
@@ -38,7 +38,7 @@ local ZOOM_STEP, ZOOM_MIN, ZOOM_MAX = 1.1, 0.7, 2.5
 local chosen = { target = 'swarm', minutes = 10, scope = 'mine' }
 local sortKey, descending = 'total', false
 local zoom = 1
-local HIGH_FIRST = { dps = true, range = true }
+local HIGH_FIRST = { dps = true, effective = true, range = true }
 
 local OPTIONS = {
 	{ id = 'target', choices = { { value = 'swarm', label = 'Ground' }, { value = 'boss', label = 'Boss' }, { value = 'air', label = 'Air' } } },
@@ -47,7 +47,7 @@ local OPTIONS = {
 }
 local OPTION_HINTS = {
 	target = 'What the turrets shoot at. Damage is read for its armour, and weapons that cannot aim at it are left out.',
-	minutes = 'How long a turret fires without a pause, for the last column.',
+	minutes = 'How long the fight lasts, for the last column.',
 	scope = 'Turrets that your own builders lead to, or those of your whole team.',
 }
 
@@ -154,15 +154,19 @@ local function refreshRows()
 			return getFiringCycle(weaponDef, weaponDef.reload)
 		end,
 	}
+	local function measure(unitDef)
+		return Metrics.measure(env, unitDef, target)
+	end
+	if target.healths and not target.reach then
+		target.reach = Catalog.medianRange(UnitDefs, techTree, measure)
+	end
 	local roots = builderRoots(teamsIn(chosen.scope), true)
 	local reachable = Catalog.routes(techTree, roots)
 	local energyPerMetal = Catalog.energyPerMetal(teamConverterEfficiency(), UnitDefs, reachable)
 	rows = Catalog.rows({
 		unitDefs = UnitDefs, reachable = reachable,
 		energyPerMetal = energyPerMetal, seconds = chosen.minutes * 60, costPerDps = Metrics.costPerDps,
-		measure = function(unitDef)
-			return Metrics.measure(env, unitDef, target)
-		end,
+		measure = measure,
 	})
 	Catalog.sort(rows, sortKey, descending)
 	note = string.format('1 M = %.0f E', energyPerMetal)
