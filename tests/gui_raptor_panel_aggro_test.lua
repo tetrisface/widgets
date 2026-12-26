@@ -59,7 +59,7 @@ UnitDefs = {
 }
 UnitDefNames = {}
 VFS = {Include = function() return {useWaveMsg = false} end}
-Json = {decode = noop}
+Json = {decode = function(info) return info end}
 KEYSYMS = {B = 98, LCTRL = 306}
 widgetHandler = {RegisterGlobal = noop, DeregisterGlobal = noop}
 
@@ -246,4 +246,22 @@ test('the game\'s queen and resistance messages reach the screen', function()
 	end
 	assert(message({type = 'queen'})['The Queens are here!'], 'queen message')
 	assert(message({type = 'queenResistance', number = BABY_GOLIATH})['Goblin'], 'a unit that borrows its name from another')
+end)
+
+test('boss damage is relative to the max health of the bosses in the game', function()
+	local function assertDamage(expected, message)
+		local found = {}
+		for _, line in pairs(rows()) do found[line] = true end
+		assert(found['me ' .. expected], message)
+	end
+	local function bossInfo(statuses)
+		return {resistances = {}, playerDamages = {[ME] = 18e6}, statuses = statuses}
+	end
+	start({rulesParams = {pveBossInfo = bossInfo({['7'] = {health = 3e6, maxHealth = 9e6}})}})
+	assertDamage('2.0X', 'two bosses\' worth')
+
+	-- endless mode clears the bosses between waves and keeps the damage
+	rulesParams.pveBossInfo = bossInfo({})
+	widget:GameFrame(47)
+	assertDamage('2.0X', 'between waves')
 end)

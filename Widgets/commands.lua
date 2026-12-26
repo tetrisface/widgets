@@ -630,7 +630,11 @@ end
 
 -- Max half-footprint (elmos) among zero-speed unitdefs, to widen blocker searches
 local maxBlockerHalfFootprint = 0
-for _, def in pairs(UnitDefs) do
+-- The engine builds a new table on every read of a def's customParams or buildOptions, so loops
+-- over queued orders use values read once
+local isGeothermalDefId = {}
+for defId, def in pairs(UnitDefs) do
+	isGeothermalDefId[defId] = def.customParams.geothermal ~= nil
 	if def.speed <= 0.01 then
 		local halfFootprint = math.max(def.xsize or 2, def.zsize or 2) * 4
 		if halfFootprint > maxBlockerHalfFootprint then
@@ -651,8 +655,7 @@ local function isUpgradePair(buildDef, blockerDef)
 	if (buildDef.extractsMetal or 0) > 0 and (blockerDef.extractsMetal or 0) > 0 then
 		return true
 	end
-	return (buildDef.customParams and buildDef.customParams.geothermal) and
-		(blockerDef.customParams and blockerDef.customParams.geothermal) and true or false
+	return isGeothermalDefId[buildDef.id] and isGeothermalDefId[blockerDef.id]
 end
 
 -- The engine only auto-cancels a blocked build order when the blocker is immobile.
@@ -1269,9 +1272,7 @@ local function buildQueueOptimalPooling(selectedUnitIds, mods)
 									for replacementN = 1, #replacementMap[-command.id] or 0 do
 										local replacementId = replacementMap[-command.id][replacementN]
 										if table.contains(builder.buildOptions, replacementId) then
-											local temp = table.copy(command)
-											temp[1] = -replacementId
-											table.insert(builderCommands, temp)
+											table.insert(builderCommands, {-replacementId, command.params, queuedOptions})
 											break
 										end
 									end
@@ -1391,8 +1392,9 @@ local function buildQueueDistributeTransform(selectedUnitIds, mods)
 			local unitId = selectedUnitIds[i]
 			local x, _, z = Spring.GetUnitPosition(unitId)
 			local def = UnitDefs[Spring.GetUnitDefID(unitId)]
-			if def and def.buildOptions and #def.buildOptions > 0 then
-				table.insert(builders, {id = unitId, x = x, z = z, buildSpeed = 1, def = def})
+			local buildOptions = def and def.buildOptions
+			if buildOptions and #buildOptions > 0 then
+				table.insert(builders, {id = unitId, x = x, z = z, buildSpeed = 1, buildOptions = buildOptions})
 			end
 		end
 		local clusters = kmeans(commands, #builders, 100)
@@ -1477,15 +1479,13 @@ local function buildQueueDistributeTransform(selectedUnitIds, mods)
 
 					for k = loopStart, loopEnd, loopStep do
 						local clusterCommand = clusterCommands[k]
-						if table.contains(builder.def.buildOptions, -clusterCommand.id) then
+						if table.contains(builder.buildOptions, -clusterCommand.id) then
 							table.insert(builderCommands, clusterCommand)
 						elseif replacementMap[-clusterCommand.id] then
 							for replacementN = 1, #replacementMap[-clusterCommand.id] or 0 do
 								local replacementId = replacementMap[-clusterCommand.id][replacementN]
-								if table.contains(builder.def.buildOptions, replacementId) then
-									local temp = table.copy(clusterCommand)
-									temp[1] = -replacementId
-									table.insert(builderCommands, temp)
+								if table.contains(builder.buildOptions, replacementId) then
+									table.insert(builderCommands, {-replacementId, clusterCommand.params, queuedOptions})
 									break
 								end
 							end
