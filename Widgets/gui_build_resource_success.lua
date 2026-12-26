@@ -361,12 +361,13 @@ function drawResourceChange(name, type, consumption, time, releasedExpenditures,
   drawText(numberToColorText(currentChange), 95, position)
 
   if not hideBars then
-    local after = lvl + time * changeWhenBuilding
-    drawResourceBar(type, after, lvl, storage, color, changeWhenBuilding, consumption, alreadyInStall, time, position)
+    drawResourceBar(type, lvl, storage, color, changeWhenBuilding, consumption, alreadyInStall, time, position)
   end
 end
 
-function drawResourceBar(type, after, lvl, storage, color, changeWhenBuilding, consumption, alreadyInStall, time, position)
+function drawResourceBar(type, lvl, storage, color, changeWhenBuilding, consumption, alreadyInStall, time, position)
+  -- Without a builder the time is infinite, and infinity * 0 is NaN
+  local after = changeWhenBuilding == 0 and lvl or lvl + time * changeWhenBuilding
   if consumption < 1 or (not alreadyInStall and after > 0) then
     -- Prevent division by zero
     if storage <= 0 then
@@ -730,8 +731,7 @@ function drawConstructionTooltipResource(name, type, consumption, time, position
   drawText("(" .. format(percent, true) .. "%)", 80, position)
 
   if not hideBars then
-    local after = lvl + time * changeWhenBuilding
-    drawResourceBar(type, after, lvl, storage, color, changeWhenBuilding, consumption, alreadyInStall, time, position)
+    drawResourceBar(type, lvl, storage, color, changeWhenBuilding, consumption, alreadyInStall, time, position)
   end
 end
 

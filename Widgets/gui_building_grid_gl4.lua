@@ -150,13 +150,8 @@ function widget:Initialize()
 		opacity = value
 		-- widget needs reloading wholly
 	end
-	-- WG['buildinggrid'].setForceShow = function(reason, enabled, unitDefID)
-	-- 	if enabled then
-	-- 		forceShow[reason] = unitDefID
-	-- 	else
-	-- 		forceShow[reason] = nil
-	-- 	end
-	-- end
+	-- The game's Blueprint widget calls this without a nil check. This grid is always shown, so there is nothing to force.
+	WG['buildinggrid'].setForceShow = function() end
 
 	initShader()
 
