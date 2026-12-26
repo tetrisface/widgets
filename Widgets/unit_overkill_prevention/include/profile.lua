@@ -65,7 +65,7 @@ function Profile:damageTo(armorType)
 	return (self.damages[armorType] or self.damages[0]) * self.shots
 end
 
-local function fromWeapon(weaponNum, def, rules)
+local function fromWeapon(weaponNum, def, rules, plane)
 	-- interceptor is a number in the engine's defs.
 	if def.type == 'Shield' or def.paralyzer or def.stockpile or def.manualFire or def.interceptor ~= 0 then
 		return nil
@@ -73,13 +73,16 @@ local function fromWeapon(weaponNum, def, rules)
 	local reloadFrames = floor(def.reload * GAME_SPEED)
 	local shots = def.salvoSize * def.projectiles
 	local volley = (def.damages[0] or 0) * shots
-	if volley <= 0 or reloadFrames < rules.minReloadFrames then
+	if volley <= 0 or reloadFrames < (plane and rules.minPlaneReloadFrames or rules.minReloadFrames) then
 		return nil
 	end
 	local cannon = def.type == 'Cannon'
 	local profile = setmetatable({
 		weaponNum = weaponNum,
+		plane = plane,
 		range = def.range,
+		-- How far away another target may be: a plane flies to it.
+		reach = def.range * (plane and rules.planeReach or 1),
 		reloadFrames = reloadFrames,
 		shots = shots,
 		volley = volley,
@@ -103,15 +106,20 @@ end
 
 --- The profile of the weapon to direct, or nil when the unit has none. A weapon qualifies when
 --- an order can arrive between two of its shots and it has a long range or a slow shot; of
---- several, the one with the biggest volley is taken.
---- @param rules table minReloadFrames, minRange, minFlightFrames, gravity (the map's, per frame squared)
+--- several, the one with the biggest volley is taken. Of the aircraft only fighters qualify, with
+--- a weapon that targets nothing but aircraft: a fighter knows its target before it is in range,
+--- so its reload may be shorter (minPlaneReloadFrames).
+--- @param rules table minReloadFrames, minPlaneReloadFrames, minRange, minFlightFrames, planeReach
+--- (a plane's reach in weapon ranges), gravity (the map's, per frame squared)
 function Profile.fromDefs(unitDef, weaponDefs, rules)
-	if unitDef.canFly then
+	local plane = unitDef.canFly or false
+	if plane and not unitDef.isFighterAirUnit then
 		return nil
 	end
 	local best, bestVolley = nil, -huge
 	for weaponNum, mount in ipairs(unitDef.weapons) do
-		local profile = mount.slavedTo == 0 and fromWeapon(weaponNum, weaponDefs[mount.weaponDef], rules) or nil
+		local directed = mount.slavedTo == 0 and (not plane or mount.onlyTargets.vtol)
+		local profile = directed and fromWeapon(weaponNum, weaponDefs[mount.weaponDef], rules, plane) or nil
 		if profile and profile.volley > bestVolley then
 			best, bestVolley = profile, profile.volley
 		end

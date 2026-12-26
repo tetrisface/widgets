@@ -152,6 +152,7 @@ local function generator(seed)
 		return state / MODULUS
 	end
 end
+Battle.generator = generator
 
 local function falloff(distance, radius, edge)
 	if distance > radius then
@@ -320,6 +321,7 @@ function Battle:port(side)
 		weaponTarget = function(id) return units[id].target end,
 		playerAttack = function() return false end,
 		hasTarget = function(id) return units[id].priority ~= nil end,
+		seeking = function() return false end,
 		position = function(id)
 			local one = units[id]
 			if one.alive then

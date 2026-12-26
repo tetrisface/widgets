@@ -40,7 +40,7 @@ end
 print('Running overkill prevention tests...')
 
 -- Defs in the shape of the engine's UnitDefs and WeaponDefs. Speeds are per frame, as there.
-local RULES = { minReloadFrames = 45, minRange = 600, minFlightFrames = 20, gravity = 0.13 }
+local RULES = { minReloadFrames = 45, minPlaneReloadFrames = 15, minRange = 600, minFlightFrames = 20, planeReach = 2, gravity = 0.13 }
 
 local function weaponDef(fields)
 	local def = {
@@ -108,6 +108,28 @@ end)
 test('aircraft are left alone', function()
 	local unitDef, weaponDefs = unitWith(weaponDef({}))
 	unitDef.canFly = true
+	eq(Profile.fromDefs(unitDef, weaponDefs, RULES), nil, 'profile')
+end)
+
+-- A fighter in the shape of BAR's: its missile fires at nothing but aircraft and reloads fast.
+local function fighterDefs(onlyTargets)
+	local unitDef, weaponDefs = unitWith(weaponDef({ type = 'MissileLauncher', range = 680, reload = 0.9 }))
+	unitDef.canFly, unitDef.isFighterAirUnit = true, true
+	unitDef.weapons[1].onlyTargets = onlyTargets or { vtol = true }
+	return unitDef, weaponDefs
+end
+
+test('a fighter is directed with a reload too short for a ground unit, and reaches past its range', function()
+	local unitDef, weaponDefs = fighterDefs()
+	local profile = Profile.fromDefs(unitDef, weaponDefs, RULES)
+	eq(profile.reloadFrames, 27, 'reload in frames')
+	eq(profile.plane, true, 'plane')
+	eq(profile.reach, 1360, 'reach')
+	eq(profileOf(weaponDef({ range = 710, reload = 4.3 })).reach, 710, 'reach of a ground unit')
+end)
+
+test('a fighter whose weapon also fires at ground units is left alone', function()
+	local unitDef, weaponDefs = fighterDefs({ notsub = true })
 	eq(Profile.fromDefs(unitDef, weaponDefs, RULES), nil, 'profile')
 end)
 
@@ -221,6 +243,7 @@ local function newWorld(overrides)
 		weaponTarget = function(id) return units[id].target end,
 		playerAttack = function(id) return units[id].playerAttack == true end,
 		hasTarget = function(id) return units[id].hasTarget == true end,
+		seeking = function(id) return units[id].seeking == true end,
 		position = function(id)
 			if units[id] then
 				return units[id].x, units[id].z
@@ -253,6 +276,13 @@ local function newWorld(overrides)
 	function world.shooter(id, reload, target)
 		units[id] = { x = 0, z = 0, reload = reload, target = target }
 		world.director:add(id, profileOf(weaponDef(SHOOTER)))
+	end
+
+	--- A fighter: its other target may be two weapon ranges (1360) away.
+	function world.plane(id, reload, target)
+		units[id] = { x = 0, z = 0, reload = reload, target = target }
+		local unitDef, weaponDefs = fighterDefs()
+		world.director:add(id, Profile.fromDefs(unitDef, weaponDefs, RULES))
 	end
 
 	function world.enemy(id, health, x)
@@ -589,27 +619,61 @@ test('with no shooter in a fight the director rests, then looks again', function
 	eq(world.given(), '2>12', 'awake')
 end)
 
+section('director: planes')
+
+test('planes that look for a target get one each before they find the same one', function()
+	local world = newWorld()
+	world.enemy(11, 100)
+	world.enemy(12, 100)
+	world.plane(1, 0, nil)
+	world.plane(2, 0, nil)
+	world.units[1].seeking, world.units[2].seeking = true, true
+	world.ticks(100, 115)
+	eq(world.given(), '1>11 2>12', 'orders, given once while they are on their way')
+end)
+
+test('a plane that does not look for a target gets none', function()
+	local world = newWorld()
+	world.enemy(11, 100)
+	world.plane(1, 0, nil)
+	world.ticks(100, 115)
+	eq(world.given(), '', 'orders')
+end)
+
+test('a plane flies to its other target: it may be out of range, within its reach', function()
+	local world = newWorld()
+	world.enemy(11, 100)
+	world.enemy(12, 100, 1000)
+	world.enemy(13, 100, 1400)
+	shotInTheAir(world)
+	world.plane(2, 100, 11)
+	world.ticks(102, 102)
+	eq(world.given(), '2>12', 'orders')
+end)
+
 -- widget -----------------------------------------------------------------
 
 -- The widget file against a fake Spring: artillery units of team 0 (1, 2, ...) aim at enemy 11,
 -- which one shot kills; enemies 12, 13, ... stand next to it, one for each further unit.
 local CMD_SET_TARGET = 34923
 
-local function loadWidget(shooters)
-	local game = { orders = {}, selected = {}, frame = 0, command = {}, rules = {}, lit = {} }
-	local units, team = {}, {}
+-- With `fighters` the units of team 0 are fighters whose weapons aim at nothing yet. game.queue
+-- holds a unit's commands as { cmdID, options, target, tag }, the first in front.
+local function loadWidget(shooters, fighters)
+	local game = { orders = {}, selected = {}, frame = 0, command = {}, queue = {}, rules = {}, lit = {}, units = {} }
+	local units, team = game.units, {}
 	for i = 1, shooters or 2 do
-		units[i] = { team = 0, def = 1, x = 0, z = 0, target = 11 }
-		units[10 + i] = { team = 1, def = 2, x = 280 + 20 * i, z = 0, health = 100 }
+		units[i] = { team = 0, def = 1, x = 0, y = 0, z = 0, target = not fighters and 11 or nil }
+		units[10 + i] = { team = 1, def = 2, x = 280 + 20 * i, y = fighters and 200 or 0, z = 0, health = 100 }
 		team[i] = i
 	end
 	UnitDefs = {
-		{ weapons = { { weaponDef = 7, slavedTo = 0 } }, canFly = false, armorType = 0, power = 170 },
-		{ weapons = {}, canFly = false, armorType = 0, power = 60 },
+		{ weapons = { { weaponDef = 7, slavedTo = 0, onlyTargets = { vtol = true } } }, canFly = fighters or false, isFighterAirUnit = fighters or false, armorType = 0, power = 170, health = 100 },
+		{ weapons = {}, canFly = false, armorType = 0, power = 60, health = 100 },
 	}
-	WeaponDefs = { [7] = weaponDef({ range = 710, reload = 4.3, damages = { [0] = 182 } }) }
+	WeaponDefs = { [7] = weaponDef(fighters and { type = 'MissileLauncher', range = 680, reload = 0.9, damages = { [0] = 182 } } or { range = 710, reload = 4.3, damages = { [0] = 182 } }) }
 	Game = { gravity = 120 }
-	CMD = { ATTACK = 20, AREA_ATTACK = 21, MANUALFIRE = 105, STOP = 0, OPT_INTERNAL = 8 }
+	CMD = { ATTACK = 20, AREA_ATTACK = 21, MANUALFIRE = 105, STOP = 0, FIGHT = 16, INSERT = 1, REMOVE = 2, OPT_INTERNAL = 8, OPT_ALT = 128 }
 	GameCMD = { UNIT_SET_TARGET_NO_GROUND = 34922, UNIT_SET_TARGET = CMD_SET_TARGET, UNIT_CANCEL_TARGET = 34924, UNIT_SET_TARGET_RECTANGLE = 34925 }
 	include = dofile
 	widget = { canControlUnits = true }
@@ -628,18 +692,25 @@ local function loadWidget(shooters)
 			check(weaponNum == 1 and key == 'reloadFrame', 'weapon state read as ' .. tostring(weaponNum) .. ' ' .. tostring(key))
 			return 0
 		end,
-		GetUnitWeaponTarget = function(id) return 1, false, units[id].target end,
-		GetUnitCurrentCommand = function(id)
-			if game.command[id] then
-				return game.command[id][1], game.command[id][2], 1
+		GetUnitWeaponTarget = function(id)
+			if units[id].target then
+				return 1, false, units[id].target
+			end
+			return 0
+		end,
+		GetUnitCurrentCommand = function(id, index)
+			local command = game.queue[id] and game.queue[id][index or 1] or not index and game.command[id]
+			if command then
+				return command[1], command[2], command[4] or 1, command[3]
 			end
 		end,
 		GetUnitRulesParam = function(id, key) return game.rules[id] and game.rules[id][key] end,
 		GetUnitPosition = function(id)
 			if units[id] then
-				return units[id].x, 0, units[id].z
+				return units[id].x, units[id].y, units[id].z
 			end
 		end,
+		GetGroundHeight = function() return 0 end,
 		GetUnitHealth = function(id) return units[id] and units[id].health, 100 end,
 		GetUnitsInCylinder = function(x, z, radius, allegiance)
 			check(allegiance == -4, 'the search asks for enemy units')
@@ -652,9 +723,22 @@ local function loadWidget(shooters)
 			table.sort(ids)
 			return ids
 		end,
+		GetUnitsInBox = function(minX, minY, minZ, maxX, maxY, maxZ, allegiance)
+			check(allegiance == -4, 'the search asks for enemy units')
+			local ids = {}
+			for id, unit in pairs(units) do
+				if unit.team == 1 and unit.x >= minX and unit.x <= maxX and unit.y >= minY and unit.y <= maxY and unit.z >= minZ and unit.z <= maxZ then
+					ids[#ids + 1] = id
+				end
+			end
+			table.sort(ids)
+			return ids
+		end,
 		GetUnitWeaponTryTarget = function() return true end,
+		GetUnitWeaponTestTarget = function() return true end,
 		GiveOrderToUnit = function(id, cmdID, params, options)
-			game.orders[#game.orders + 1] = string.format('%d %d %s %s', id, cmdID, tostring(params), tostring(options))
+			params = type(params) == 'table' and table.concat(params, ' ') or tostring(params)
+			game.orders[#game.orders + 1] = string.format('%d %d %s %s', id, cmdID, params, tostring(options))
 		end,
 	}
 	WG = {
@@ -741,6 +825,71 @@ test('where the game forbids unit control the widget removes itself', function()
 	widget.canControlUnits = false
 	widget:Initialize()
 	eq(game.removed, true, 'removed')
+end)
+
+section('widget: fighters')
+
+-- Fighters 1 and 2 of team 0 on a Fight order (16). Enemy planes 11, 12, 13: one missile kills.
+-- An attack order in front of a queue reads: insert (1) at 0, Attack (20), no options, target.
+local function loadFighters()
+	local game = loadWidget(3, true)
+	game.queue[1], game.queue[2] = { { 16, 0 } }, { { 16, 0 } }
+	return game
+end
+
+test('fighters on a Fight order get an attack order each, before they have a target', function()
+	local game = loadFighters()
+	game.frames(100, 110)
+	eq(table.concat(game.orders, ', '), '1 1 0 20 0 11 128, 2 1 0 20 0 12 128', 'orders')
+end)
+
+test('an attack that a fighter\'s Fight order made is no player order, an attack alone is', function()
+	local game = loadFighters()
+	game.queue[1] = { { 20, 0, 11 }, { 16, 0 } }
+	game.queue[2] = { { 20, 0, 11 } }
+	game.frames(100, 110)
+	eq(table.concat(game.orders, ', '), '1 1 0 20 0 12 128', 'orders: the unit the player directs keeps its target')
+end)
+
+test('a new attack order takes the place of the one the widget gave before', function()
+	local game = loadFighters()
+	game.frames(100, 110)
+	game.queue[2] = { { 20, 0, 12, 7 }, { 16, 0 } }
+	game.units[12].health = 0
+	game.frames(111, 150)
+	eq(game.ordersFor(2), '2 1 0 20 0 12 128, 2 2 7 0, 2 1 0 20 0 13 128', 'orders')
+end)
+
+test('a fighter on a Move order keeps its course: it gets no attack order', function()
+	local game = loadFighters()
+	game.queue[1], game.queue[2] = { { 10, 0 } }, { { 10, 0 } }
+	game.units[1].target, game.units[2].target = 11, 11
+	game.frames(100, 110)
+	eq(table.concat(game.orders, ', '), '', 'orders')
+	game.queue[2] = { { 16, 0 } }
+	game.frames(111, 120)
+	eq(table.concat(game.orders, ', '), '2 1 0 20 0 12 128', 'orders once the second one is on a Fight order')
+end)
+
+test('an attack order of the player on the target the widget chose is the player\'s', function()
+	local game = loadFighters()
+	game.frames(100, 110)
+	game.selected = { 2 }
+	widget:CommandNotify(20, { 12 }, {})
+	game.queue[2] = { { 20, 0, 12 } }
+	game.units[12].health = 0
+	game.frames(111, 150)
+	eq(game.ordersFor(2), '2 1 0 20 0 12 128', 'orders')
+end)
+
+test('a fighter takes a radar dot in the air for a plane like itself, and looks at nothing on the ground', function()
+	local game = loadFighters()
+	for id = 11, 13 do
+		game.units[id].def, game.units[id].health = nil, nil
+	end
+	game.units[11].y = 0
+	game.frames(100, 110)
+	eq(table.concat(game.orders, ', '), '1 1 0 20 0 12 128, 2 1 0 20 0 13 128', 'orders')
 end)
 
 if failures > 0 then

@@ -1,15 +1,19 @@
 -- Run with: lua tests/unit_overkill_prevention_sim.lua [seeds per row, default 40] [table name or all] [flat|hills|ridge, default hills]
+-- Tables: fair, mirrored, rushed, latency, lead, search, budget (ground model), air (air model).
 -- luacheck: globals dofile print arg
 -- Fights armies in the battle model, with and without the overkill prevention director, and
 -- prints how the directed army does. Each seed is fought from both sides of the field, so that
 -- neither side has an edge.
 
 local Battle = dofile('tests/unit_overkill_prevention_battle.lua')
+local Air = dofile('tests/unit_overkill_prevention_air.lua')
 
 local SEEDS = tonumber(arg and arg[1]) or 40
 local ONLY = arg and arg[2] ~= 'all' and arg[2]
 local TERRAIN = arg and arg[3] or 'hills'
 local MAX_FRAMES = 30 * 600
+-- The last planes of an air battle can circle each other without end.
+local AIR_FRAMES = 30 * 120
 local LATENCY = 6
 
 local MIRRORED = {
@@ -36,6 +40,16 @@ local RUSHED = {
 	{ 'starburst rockets < plasma', { { 'armmerl', 10 } }, { { 'armham', 24 } } },
 }
 
+-- Groups of fighters on a Fight order at each other, in the air model.
+local AIR = {
+	{ 'T1 fighters (Arm)', { { 'armfig', 30 } } },
+	{ 'T1 fighters (Cor)', { { 'corveng', 30 } } },
+	{ 'T2 fighters (Arm)', { { 'armhawk', 30 } } },
+	{ 'T2 fighters (Cor)', { { 'corvamp', 30 } } },
+	{ '10 T1 fighters', { { 'armfig', 10 } } },
+	{ '60 T1 fighters', { { 'armfig', 60 } } },
+}
+
 local function copy(source, changes)
 	local out = {}
 	for key, value in pairs(source) do
@@ -47,7 +61,11 @@ local function copy(source, changes)
 	return out
 end
 
-local function battle(seed, armies, latency)
+--- `options` of the air model (spread, agility) make the battle one in the air.
+local function battle(seed, armies, latency, options)
+	if options then
+		return Air.new(copy(options, { seed = seed, latency = latency or LATENCY, armies = armies })):run(AIR_FRAMES)
+	end
 	return Battle.new({ seed = seed, latency = latency or LATENCY, armies = armies, terrain = TERRAIN }):run(MAX_FRAMES)
 end
 
@@ -56,7 +74,7 @@ end
 --- @return table outcome Of `army`: wins and worthLeft in percent, overkill and missed in
 --- percent of the damage fired, orders per shot, and the length of the fight in seconds. Of the
 --- enemy: enemyLeft, enemyOverkill, enemyMissed.
-local function fight(army, enemy, director, latency)
+local function fight(army, enemy, director, latency, air)
 	local sum = { wins = 0, left = 0, enemyLeft = 0, fired = 0, over = 0, missed = 0, enemyFired = 0, enemyOver = 0, enemyMissed = 0, orders = 0, shots = 0, frames = 0 }
 	local count = 0
 	for seed = 1, SEEDS do
@@ -64,7 +82,7 @@ local function fight(army, enemy, director, latency)
 			local armies = {}
 			armies[side] = { units = army, director = director }
 			armies[3 - side] = { units = enemy }
-			local result = battle(seed, armies, latency)
+			local result = battle(seed, armies, latency, air)
 			local own, other = result[side], result[3 - side]
 			count = count + 1
 			sum.wins = sum.wins + (result.winner == side and 1 or result.winner == 0 and 0.5 or 0)
@@ -134,6 +152,30 @@ function TABLES.fair()
 		end
 		print(string.format('%-28s %5.0f', scenario[1], 100 * wins / (SEEDS * 2)))
 	end
+	for _, scenario in ipairs(AIR) do
+		local wins = 0
+		for seed = 1, SEEDS * 2 do
+			local winner = battle(seed, { { units = scenario[2] }, { units = scenario[2] } }, nil, {}).winner
+			wins = wins + (winner == 1 and 1 or winner == 0 and 0.5 or 0)
+		end
+		print(string.format('%-28s %5.0f', scenario[1], 100 * wins / (SEEDS * 2)))
+	end
+end
+
+--- The engine is the judge of the air model: tests/engine/run_overkill_air.ps1 fights these
+--- battles in it. The last rows change what the model estimates, the turn and the spacing.
+function TABLES.air()
+	heading('Equal groups of fighters, one with the director (air model)', 'wins %')
+	for _, scenario in ipairs(AIR) do
+		mirrorRow(scenario[1], fight(scenario[2], scenario[2], Air.DIRECTOR, nil, {}))
+	end
+	for _, change in ipairs({ { 'turn x 0.67', { agility = 0.67 } }, { 'turn x 1.5', { agility = 1.5 } }, { 'spacing 15', { spread = 15 } }, { 'spacing 40', { spread = 40 } } }) do
+		mirrorRow('T1 fighters, ' .. change[1], fight(AIR[1][2], AIR[1][2], Air.DIRECTOR, nil, change[2]))
+	end
+	heading('Frames an order needs to arrive (T1 fighters, air model)', 'wins %')
+	for _, latency in ipairs({ 0, 3, 6, 12, 20 }) do
+		mirrorRow(tostring(latency), fight(AIR[1][2], AIR[1][2], Air.DIRECTOR, latency, {}))
+	end
 end
 
 function TABLES.rushed()
@@ -176,7 +218,7 @@ print(string.format('Overkill prevention in the battle model: %d battles per row
 print('army left: worth alive at the end, by health. overkill: damage beyond the health that was left.')
 print('missed: damage of shots that hit nobody. Both in percent of the damage fired. w/o: without the director.')
 
-for _, name in ipairs({ 'fair', 'mirrored', 'rushed', 'latency', 'lead', 'search', 'budget' }) do
+for _, name in ipairs({ 'fair', 'mirrored', 'rushed', 'latency', 'lead', 'search', 'budget', 'air' }) do
 	if not ONLY or ONLY == name then
 		TABLES[name]()
 	end

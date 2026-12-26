@@ -20,12 +20,13 @@ local MAX_CANDIDATES = 32
 --- @param engine table The engine port:
 ---   reloadFrame(unitID, weaponNum) -> frame the weapon is ready again, nil when the unit is gone
 ---   weaponTarget(unitID, weaponNum) -> the unit the weapon aims at, or nil
----   playerAttack(unitID) -> true while the unit runs an attack order from the player
+---   playerAttack(unitID) -> true while an order from the player decides what the unit fires at
 ---   hasTarget(unitID) -> true while the unit has a set target
+---   seeking(unitID) -> true while the unit has no target and attacks the first enemy it finds
 ---   position(unitID) -> x, z, or nil
----   health(unitID) -> health, or nil when dead or unknown
----   traits(unitID) -> armorType, power, or nil when the unit's type is unknown
----   enemiesIn(x, z, radius) -> unitID[], free to change
+---   health(unitID, shooterID) -> health, or nil when dead or unknown to that shooter
+---   traits(unitID, shooterID) -> armorType, power, or nil when the unit's type is unknown
+---   enemiesIn(x, z, radius, shooterID) -> unitID[] of the enemies that shooter may look at, free to change
 ---   canHit(unitID, weaponNum, targetID) -> boolean
 ---   setTarget(unitID, targetID), cancelTarget(unitID)
 --- @param ledger table A Ledger
@@ -91,7 +92,7 @@ end
 --- Damage of the shooter's next volley on the target, and the frames it flies.
 function Director:expect(shooter, target)
 	local engine, profile = self.engine, shooter.profile
-	local armorType = engine.traits(target)
+	local armorType = engine.traits(target, shooter.id)
 	local x, z = engine.position(shooter.id)
 	local targetX, targetZ = engine.position(target)
 	if not armorType or not x or not targetX then
@@ -103,7 +104,7 @@ end
 
 --- True when the damage on its way kills the target without the shooter's own next shot.
 function Director:covered(shooter, target)
-	local health = self.engine.health(target)
+	local health = self.engine.health(target, shooter.id)
 	return health ~= nil and self.ledger:pending(target, shooter.id) >= health
 end
 
@@ -112,8 +113,8 @@ end
 --- alternative: unknown, immune, covered or out of range.
 function Director:rank(shooter, target, x, z)
 	local engine, profile = self.engine, shooter.profile
-	local health = engine.health(target)
-	local armorType, power = engine.traits(target)
+	local health = engine.health(target, shooter.id)
+	local armorType, power = engine.traits(target, shooter.id)
 	local targetX, targetZ = engine.position(target)
 	if not health or not armorType or not targetX then
 		return nil
@@ -122,7 +123,7 @@ function Director:rank(shooter, target, x, z)
 	local away = sqrt(dx * dx + dz * dz)
 	local damage = profile:damageTo(armorType)
 	local left = health - self.ledger:pending(target, shooter.id)
-	if away > profile.range or damage <= 0 or left <= 0 then
+	if away > profile.reach or damage <= 0 or left <= 0 then
 		return nil
 	end
 	return (away * profile.proximityPriority + profile.range * 0.4 + 100) * (profile.secDamage + left) / (damage * power)
@@ -163,8 +164,8 @@ function Director:alternative(shooter, current)
 	if not x or not targetX then
 		return nil
 	end
-	return self:best(shooter, current, x, z, engine.enemiesIn(targetX, targetZ, self.config.searchRadius))
-		or self:best(shooter, current, x, z, engine.enemiesIn(x, z, shooter.profile.range))
+	return self:best(shooter, current, x, z, engine.enemiesIn(targetX, targetZ, self.config.searchRadius, shooter.id))
+		or self:best(shooter, current, x, z, engine.enemiesIn(x, z, shooter.profile.reach, shooter.id))
 end
 
 --- Ends a target the widget set, so that the engine chooses again.
@@ -241,6 +242,38 @@ function Director:fired(shooter, frame)
 	shooter.seen, shooter.aim, shooter.readySince, shooter.refused = nil, nil, nil, nil
 end
 
+--- Gives the shooter the target and counts the order against the budget.
+function Director:order(shooter, target, frame)
+	self.credit = self.credit - self.orderCost
+	self.engine.setTarget(shooter.id, target)
+	shooter.override, shooter.orderFrame = target, frame
+end
+
+--- A shooter that attacks the first enemy it finds (a plane on a Fight order) gets a target of
+--- its own before that: all the planes around it would find the same enemy. Returns true when
+--- it has one, also while the order is on its way.
+function Director:scout(shooter, frame)
+	local engine = self.engine
+	if not engine.seeking(shooter.id) then
+		return false
+	end
+	local want = shooter.override
+	if not (want and frame - shooter.orderFrame <= self.config.settleFrames and engine.health(want, shooter.id)) then
+		shooter.override = nil
+		if self.credit < self.orderCost then
+			return false
+		end
+		local x, z = engine.position(shooter.id)
+		want = x and self:best(shooter, nil, x, z, engine.enemiesIn(x, z, shooter.profile.reach, shooter.id))
+		if not want then
+			return false
+		end
+		self:order(shooter, want, frame)
+	end
+	self:aim(shooter, want, frame)
+	return true
+end
+
 --- One look at one shooter. Returns true when the shooter is in a fight.
 function Director:evaluate(shooter, frame)
 	local engine, weaponNum = self.engine, shooter.profile.weaponNum
@@ -262,6 +295,9 @@ function Director:evaluate(shooter, frame)
 	local current = engine.weaponTarget(shooter.id, weaponNum)
 	shooter.seen = current
 	if not current then
+		if self:scout(shooter, frame) then
+			return true
+		end
 		shooter.aim, shooter.readySince = nil, nil
 		self.ledger:release(shooter.id)
 		return reload > frame
@@ -286,9 +322,7 @@ function Director:evaluate(shooter, frame)
 		return true
 	end
 	if want ~= current then
-		self.credit = self.credit - self.orderCost
-		engine.setTarget(shooter.id, want)
-		shooter.override, shooter.orderFrame = want, frame
+		self:order(shooter, want, frame)
 	end
 	self:aim(shooter, want, frame)
 	return true
