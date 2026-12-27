@@ -172,6 +172,49 @@ do
 	eq(hit.kind .. ':' .. hit.id, 'drop:graphMode', 'a dropdown button')
 end
 
+section('a table too tall for the screen scrolls')
+do
+	-- 80 players, with the screen's bottom edge 600 px under the panel's top.
+	local huge = { groupSizes = { 40, 40 }, maxBottom = 600 }
+	local L = Layout.Compute(spec(huge), Theme.size, measure)
+	eq(L.height, 600, 'the panel ends at the screen\'s bottom edge')
+	eq(L.graph.y2 - L.graph.y1, Theme.size.graphMinH, 'the graph gives way first')
+	eq(L.rows[1].index, 1, 'the list starts at its top')
+	check(#L.rows < 80, 'only the rows that show are placed')
+
+	local fits = Layout.Compute(spec({ maxBottom = 500 }), Theme.size, measure)
+	eq(fits.height, 500, 'a table that fits above the edge only shortens the graph')
+	eq(#fits.rows, 16, 'and shows every row')
+	eq(fits.scrollbar, nil, 'without a scrollbar')
+
+	local low = Layout.Compute(spec({ groupSizes = { 40, 40 }, maxBottom = 100 }), Theme.size, measure)
+	check(low.body.y2 - low.body.y1 >= 3 * Theme.size.rowH, 'a panel too low for its table still shows three rows')
+
+	local bar = L.scrollbar
+	eq(Layout.Hit(L, L.width - 2, bar.y1 + 2), bar, 'the scrollbar takes the cursor along the right edge')
+	eq(Layout.Hit(L, L.width - 2, L.height - 2).kind, 'grip', 'but leaves the corner to the grip')
+
+	Layout.Scroll(L, math.huge)
+	local last = L.rows[#L.rows]
+	eq(last.index, 80, 'scrolled to its end, the list shows its last row')
+	eq(last.y2, L.height, 'on the panel\'s bottom edge')
+	eq(bar.thumbY2, bar.y2, 'with the thumb at the end of its way')
+	Layout.Scroll(L, -50)
+	eq(L.rows[1].index .. ':' .. L.rows[1].y1, '1:' .. L.body.y1, 'and never scrolls past its top')
+
+	Layout.Scroll(L, Layout.ThumbScroll(L, bar.y2 - (bar.thumbY2 - bar.thumbY1)))
+	eq(L.rows[#L.rows].index, 80, 'the thumb dragged to the end of its way shows the last row')
+	eq(Layout.ThumbScroll(L, bar.y1), 0, 'and at its start, the first')
+
+	Layout.Scroll(L, 9) -- half a row
+	eq(Layout.Hit(L, 20, L.body.y1 - 2).kind, 'panel', 'a row takes no cursor where the table\'s head covers it')
+	eq(Layout.Hit(L, 20, L.body.y1 + 2).index, 1, 'only where it shows')
+
+	huge.scroll = 200
+	eq(Layout.Compute(spec(huge), Theme.size, measure).body.scroll, 200, 'a new layout keeps the scroll')
+	eq(Layout.Compute(spec({ maxBottom = 600, scroll = 200 }), Theme.size, measure).body.scroll, 0, 'as far as the list still reaches')
+end
+
 section('dropdown menus')
 do
 	local L = Layout.Compute(spec(), Theme.size, measure)

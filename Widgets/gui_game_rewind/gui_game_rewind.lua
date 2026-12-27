@@ -1,0 +1,706 @@
+-- luacheck: globals pcall type Game WeaponDefs FeatureDefs
+-- luacheck: no self
+function widget:GetInfo()
+	return {
+		name = 'Game Rewind',
+		desc = 'Shows an earlier moment of the running game in the main view, and goes back to the live game with one key. It records what you could see. The game itself is not touched, so nothing can go out of sync.',
+		author = 'tetrisface',
+		date = '2026',
+		license = 'GNU GPL, v2 or later',
+		-- A low layer draws late in a call-in: the stage puts a copy of the screen back in
+		-- DrawScreenEffects, over the health bars and names of the live game, and before the blur
+		-- behind the panels (gfx_guishader, -990000).
+		layer = -96000,
+		enabled = true,
+	}
+end
+
+-- The widget wires the modules to the game. include/: codec (world values as u16), history (the
+-- recorded log), ballistics (the flight of a shot), recorder (game events to records), poses (how
+-- each type of unit looks at work), view (the recorded world at a frame), timeline (the clock of the
+-- rewind), stage_gl4 (the drawing in the world), panel (the bar on the screen).
+-- include() hands the module this widget's environment; BAR's sandbox runs a VFS.Include without
+-- one in an empty environment.
+local INCLUDE = 'Widgets/gui_game_rewind/include/'
+local Codec = include(INCLUDE .. 'codec.lua')
+local History = include(INCLUDE .. 'history.lua')
+local Ballistics = include(INCLUDE .. 'ballistics.lua')
+local Recorder = include(INCLUDE .. 'recorder.lua')
+local Poses = include(INCLUDE .. 'poses.lua')
+local View = include(INCLUDE .. 'view.lua')
+local Timeline = include(INCLUDE .. 'timeline.lua')
+local Stage = include(INCLUDE .. 'stage_gl4.lua')
+local Panel = include(INCLUDE .. 'panel.lua')
+
+local Config = {
+	maxMegabytes = 48, -- of history; the oldest part goes when it is over
+	replaySeconds = 10, -- how far back the instant replay starts
+	stepSeconds = 5, -- one step of the arrow keys
+	showChip = true, -- the small button that starts a rewind, while the game is live
+}
+
+local floor, max = math.floor, math.max
+local spGetUnitDefID, spGetUnitTeam, spGetUnitIsDead, spGetUnitLosState = Spring.GetUnitDefID, Spring.GetUnitTeam, Spring.GetUnitIsDead, Spring.GetUnitLosState
+local spGetUnitHealth, spGetUnitNoDraw = Spring.GetUnitHealth, Spring.GetUnitNoDraw
+
+local ACTIONS = {}
+local FRAME_PIXELS = 3 -- of the frame around the view during a rewind, at a 1440 px tall view
+local EAGER_FRAMES = 900 -- how close to the live game the rewind makes the recorder write every sample
+
+-- The bar and the chip
+local font
+local viewX, viewY, uiScale = 1, 1, 1
+local layout
+local chipList
+local ui = { menu = false, hover = nil, hoverValue = nil, hoverX = nil, dragging = false, state = {} }
+
+local codec, history, recorder, poses, view, timeline
+local liveSelection = {} -- what was selected when the rewind started
+local stage -- nil when the graphics card or the engine cannot draw the rewind
+local myAllyTeam, fullView = nil, false
+local mobileDef, heightDef, ignoredDef = {}, {}, {}
+local unfoldingDef = {} -- types whose script gives them another pose when they start to work
+local treeDef = {} -- feature types the game draws as trees
+local weaponProfile = {} -- per weapon def: Ballistics profile, false for a weapon without shots
+local aiTeam = {} -- teams no player gives orders to
+-- Units in sight that the game itself does not draw (a hat not yet given, a mex under a turret).
+-- They are not recorded until the game draws them.
+local hiddenUnits = {}
+local CHECK_FRAMES = 30 -- between two looks at the hidden units and at the poses
+
+-- The kinds of order the rewind shows, by command ID (a build order is a negative ID).
+local ORDER_KIND = {
+	[10] = 1, -- move
+	[16] = 2, -- fight
+	[20] = 3, -- attack
+	[15] = 4, -- patrol
+	[25] = 6, [40] = 6, -- guard, repair
+	[90] = 7, [125] = 7, [130] = 7, -- reclaim, resurrect, capture
+	[75] = 8, [80] = 8, [81] = 8, -- load, unload
+}
+local BUILD_KIND = 5
+
+--------------------------------------------------------------------------------
+-- Units in sight
+--------------------------------------------------------------------------------
+
+-- @return boolean whether the player sees other units than before. A spectator who sees all teams
+-- sees the same units whichever team is watched.
+local function readView()
+	local _, full = Spring.GetSpectatingState()
+	local ally = Spring.GetLocalAllyTeamID()
+	local changed = full ~= fullView or (not full and ally ~= myAllyTeam)
+	fullView, myAllyTeam = full, ally
+	return changed
+end
+
+local function addUnit(unitID, unitDefID, unitTeam)
+	unitDefID = unitDefID or spGetUnitDefID(unitID)
+	-- GetUnitIsDead is nil for a unit this player cannot see.
+	if not unitDefID or ignoredDef[unitDefID] or spGetUnitIsDead(unitID) ~= false then
+		return
+	end
+	if not fullView and (spGetUnitLosState(unitID, nil, true) or 0) % 2 == 0 then
+		return
+	end
+	if spGetUnitNoDraw(unitID) then
+		hiddenUnits[unitID] = true
+		return
+	end
+	recorder:unitAdded(unitID, unitDefID, unitTeam or spGetUnitTeam(unitID) or 0)
+	if unfoldingDef[unitDefID] then
+		poses:add(unitID, unitDefID)
+	end
+end
+
+local function removeUnit(unitID, died)
+	hiddenUnits[unitID] = nil
+	poses:remove(unitID)
+	recorder:unitRemoved(unitID, died)
+end
+
+-- A hidden unit that the game draws now comes into the recording.
+local function checkHidden()
+	for unitID in pairs(hiddenUnits) do
+		if spGetUnitIsDead(unitID) ~= false then
+			hiddenUnits[unitID] = nil
+		elseif not spGetUnitNoDraw(unitID) then
+			hiddenUnits[unitID] = nil
+			addUnit(unitID)
+		end
+	end
+end
+
+-- The player sees the game with other eyes now (became a spectator, changed the team watched).
+local function lookAgain()
+	local all = recorder.all
+	for i = #all, 1, -1 do
+		recorder:unitRemoved(all[i], false)
+	end
+	for unitID in pairs(hiddenUnits) do
+		hiddenUnits[unitID] = nil
+	end
+	local units = Spring.GetAllUnits()
+	for i = 1, #units do
+		addUnit(units[i])
+	end
+end
+
+function widget:UnitCreated(unitID, unitDefID, unitTeam)
+	addUnit(unitID, unitDefID, unitTeam)
+end
+
+function widget:UnitFinished(unitID, unitDefID, unitTeam)
+	if recorder:has(unitID) then
+		recorder:finished(unitID)
+	else
+		addUnit(unitID, unitDefID, unitTeam)
+	end
+end
+
+function widget:UnitDestroyed(unitID)
+	removeUnit(unitID, true)
+end
+
+function widget:UnitEnteredLos(unitID, unitTeam, _, unitDefID)
+	if not fullView then
+		addUnit(unitID, unitDefID, unitTeam)
+	end
+end
+
+function widget:UnitLeftLos(unitID)
+	if not fullView then
+		removeUnit(unitID, false)
+	end
+end
+
+function widget:UnitGiven(unitID, unitDefID, newTeam)
+	removeUnit(unitID, false)
+	addUnit(unitID, unitDefID, newTeam)
+end
+
+function widget:UnitTaken(unitID)
+	removeUnit(unitID, false)
+end
+
+function widget:PlayerChanged()
+	if readView() then
+		lookAgain()
+	end
+end
+
+function widget:UnitDamaged(unitID)
+	recorder:damaged(unitID)
+end
+
+-- The game hands every widget the explosions of a frame the player can see.
+function widget:VisibleExplosionBatch(events, count)
+	recorder:explosions(events, count)
+end
+
+function widget:UnitCommand(unitID, _, unitTeam, cmdID, cmdParams, cmdOpts)
+	local kind = cmdID < 0 and BUILD_KIND or ORDER_KIND[cmdID]
+	if not kind or aiTeam[unitTeam] or not recorder:has(unitID) then
+		return
+	end
+	local x, y, z = cmdParams[1], cmdParams[2], cmdParams[3]
+	if not z then
+		-- One number is a unit or, counted on from the unit IDs, a feature.
+		if not x then
+			return
+		end
+		if x < Game.maxUnits then
+			x, y, z = Spring.GetUnitPosition(x)
+		else
+			x, y, z = Spring.GetFeaturePosition(x - Game.maxUnits)
+		end
+		if not x then
+			return
+		end
+	end
+	recorder:order(unitID, kind, cmdOpts and cmdOpts.shift or false, x, y, z)
+end
+
+function widget:GameFrame(n)
+	recorder:frame(n)
+	if n % CHECK_FRAMES == 0 then
+		checkHidden()
+		poses:check(n)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- The rewind
+--------------------------------------------------------------------------------
+
+-- The oldest and the newest frame the rewind can show. A moving unit is known up to its last
+-- sample, so the newest frame is one sample interval behind the game.
+local function range()
+	local first, last = history:range()
+	if not first then
+		return nil
+	end
+	return first, max(first, last - recorder.interval - 1)
+end
+
+-- A tree, a rock or a wreck of the live game goes on the stage for its shadow. The game draws a tree
+-- at 0.9 to 1.1 of its size, by its ID (TREE_RANDOMIZATION in modelmaterials_gl4/templates/cus_gl4.vert.glsl).
+local function addFeature(featureID)
+	local x, y, z = Spring.GetFeaturePosition(featureID)
+	if x then
+		local featureDefID = Spring.GetFeatureDefID(featureID)
+		local size = treeDef[featureDefID] and 0.9 + 0.2 * (featureID % 65536 * 0.01 % 1) or 1
+		stage:feature(featureID, featureDefID, x, y, z, Spring.GetFeatureHeading(featureID) * math.pi / 32768, size)
+	end
+end
+
+local function leave()
+	if not timeline.rewinding then
+		return
+	end
+	timeline:exit()
+	recorder.eager = false
+	Spring.SelectUnitArray(liveSelection)
+	view:forgetAll()
+	ui.menu, ui.dragging = false, false
+	layout = nil
+	stage.clear()
+	stage:clearFeatures()
+	stage:deleteCopies()
+end
+
+-- Runs a step of the rewind. An error in it ends the rewind, not the widget: the recording goes on.
+local function safely(action, ...)
+	local ok, message = pcall(action, ...)
+	if not ok then
+		Spring.Echo('Game Rewind: back to the live game after an error: ' .. tostring(message))
+		pcall(gl.UseShader, 0)
+		pcall(leave)
+	end
+end
+
+-- A call-in that has work only while the rewind is on.
+local function whileRewinding(action)
+	return function(...)
+		if timeline.rewinding then
+			safely(action, ...)
+		end
+	end
+end
+
+widget.FeatureCreated = whileRewinding(function(_, featureID)
+	addFeature(featureID)
+end)
+
+widget.FeatureDestroyed = whileRewinding(function(_, featureID)
+	stage:featureGone(featureID)
+end)
+
+local function show()
+	local frame = floor(timeline.playhead)
+	if frame ~= view.frame and not view:advance(frame) then
+		leave()
+	end
+end
+
+local function start(secondsBack, playing)
+	recorder.eager = true
+	recorder:flush()
+	local first, head = range()
+	if not first then
+		recorder.eager = false
+		return
+	end
+	liveSelection = Spring.GetSelectedUnits()
+	Spring.SelectUnitArray({})
+	timeline:enter(head)
+	local features = Spring.GetAllFeatures()
+	for i = 1, #features do
+		addFeature(features[i])
+	end
+	if secondsBack then
+		timeline:step(-secondsBack, first, head)
+		timeline.playing = playing or false
+	end
+	layout = nil
+	show()
+end
+
+--- @param secondsBack number|nil where the rewind starts, behind the game
+--- @param playing boolean|nil
+local function enter(secondsBack, playing)
+	if not timeline.rewinding and stage then
+		safely(start, secondsBack, playing)
+	end
+end
+
+widget.Update = whileRewinding(function(_, seconds)
+	local first, head = range()
+	if not first or timeline:update(seconds, first, head) == 'live' then
+		leave()
+		return
+	end
+	-- Close to the live game every sample is written, so the rewind can show up to the last one.
+	-- Further back that would only fill the history faster.
+	recorder.eager = head - timeline.playhead < EAGER_FRAMES
+	show()
+end)
+
+local function step(seconds)
+	local first, head = range()
+	if first and timeline.rewinding then
+		timeline:step(seconds, first, head)
+	end
+end
+
+ACTIONS.game_rewind = function()
+	if timeline.rewinding then
+		leave()
+	else
+		enter()
+	end
+end
+ACTIONS.game_rewind_replay = function()
+	leave()
+	enter(Config.replaySeconds, true)
+end
+ACTIONS.game_rewind_live = leave
+ACTIONS.game_rewind_back = function()
+	if not timeline.rewinding then
+		enter()
+	end
+	step(-Config.stepSeconds)
+end
+ACTIONS.game_rewind_forward = function() step(Config.stepSeconds) end
+ACTIONS.game_rewind_playpause = function()
+	if timeline.rewinding then
+		timeline:toggle()
+	end
+end
+ACTIONS.game_rewind_faster = function() timeline:faster() end
+ACTIONS.game_rewind_slower = function() timeline:slower() end
+ACTIONS.game_rewind_reverse = function() timeline:reverse() end
+ACTIONS.game_rewind_chip = function()
+	Config.showChip = not Config.showChip
+end
+ACTIONS.game_rewind_stats = function()
+	local counts = recorder.counts
+	local first, last = history:range()
+	Spring.Echo(string.format('Game Rewind: %d units in sight, %d mobile, a sample every %d frames; %.1f MB for frames %s to %s; records: %d moves, %d health, %d shots, %d orders',
+		#recorder.all, #recorder.mobile, recorder.interval, history:size() / 1048576, tostring(first), tostring(last), counts.seg, counts.hp, counts.shot, counts.order))
+end
+
+-- Key codes as widget:KeyPress gives them (luaui/Headers/keysym.h.lua).
+local KEYS = {
+	[32] = 'game_rewind_playpause', -- space
+	[276] = 'game_rewind_back', -- left
+	[275] = 'game_rewind_forward', -- right
+	[273] = 'game_rewind_faster', -- up
+	[274] = 'game_rewind_slower', -- down
+	[27] = 'game_rewind_live', -- escape
+	[8] = 'game_rewind_live', -- backspace
+}
+
+-- The keys of the rewind work only while it is on, without a modifier key, and not while the
+-- player types in the chat. A key that is held down counts once, but for the steps.
+local REPEATS = { game_rewind_back = true, game_rewind_forward = true }
+
+function widget:KeyPress(key, mods, isRepeat)
+	local action = timeline.rewinding and KEYS[key]
+	if not action or mods.ctrl or mods.alt or mods.meta or (WG.chat and WG.chat.isInputActive and WG.chat.isInputActive()) then
+		return false
+	end
+	if not isRepeat or REPEATS[action] then
+		ACTIONS[action]()
+	end
+	return true
+end
+
+-- The live units stay where they are under the picture of the past, so a click could give them an
+-- order by accident: nothing stays selected during a rewind.
+function widget:SelectionChanged(selected)
+	if timeline.rewinding and #selected > 0 then
+		return {}
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Drawing
+--------------------------------------------------------------------------------
+
+widget.DrawShadowUnitsLua = whileRewinding(function()
+	stage:drawShadows(timeline.playhead)
+end)
+
+widget.DrawPreDecals = whileRewinding(function()
+	stage.blockMarkers()
+end)
+
+widget.DrawWorldPreUnit = whileRewinding(function()
+	stage:copyWorld()
+end)
+
+widget.DrawOpaqueUnitsLua = whileRewinding(function(_, deferredPass, drawReflection, drawRefraction)
+	if not (deferredPass or drawReflection or drawRefraction) then
+		stage:restoreWorld()
+		stage:drawUnits(timeline.playhead)
+	end
+end)
+
+widget.DrawWorldPreParticles = whileRewinding(function(_, drawAboveWater, _, drawReflection, drawRefraction)
+	if drawAboveWater and not (drawReflection or drawRefraction) then
+		stage:copyScene()
+	end
+end)
+
+widget.DrawScreenEffects = whileRewinding(function()
+	stage:restoreScene()
+	stage:drawEffects(timeline.playhead)
+	-- The blur behind the panels uses a shared copy of the screen: it has to be made again.
+	local copies = WG.screencopymanager
+	if copies and copies.InvalidateScreenCopy then
+		copies.InvalidateScreenCopy()
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- The bar on the screen
+--------------------------------------------------------------------------------
+
+local function currentLayout()
+	if not layout then
+		layout = Panel.layout({ viewX = viewX, viewY = viewY, scale = uiScale, rewinding = timeline.rewinding, menu = ui.menu, speeds = timeline.speeds })
+	end
+	return layout
+end
+
+local function deleteChip()
+	if chipList then
+		gl.DeleteList(chipList)
+		chipList = nil
+	end
+end
+
+function widget:DrawScreen()
+	if not stage or not font then
+		return
+	end
+	if not timeline.rewinding then
+		-- Live: one stored drawing, nothing is worked out per frame.
+		if Config.showChip then
+			chipList = chipList or gl.CreateList(Panel.drawChip, gl, font, currentLayout())
+			gl.CallList(chipList)
+		end
+		return
+	end
+	local first, head = range()
+	if not first then
+		return
+	end
+	local x, y = Spring.GetMouseState()
+	local hover, value = Panel.hit(currentLayout(), x, y)
+	-- The speeds open while the cursor is on the speed or on the open menu.
+	local menu = hover == 'speed' or hover == 'menu'
+	if menu ~= ui.menu then
+		ui.menu, layout = menu, nil
+	end
+	local state = ui.state
+	state.playing, state.speed, state.direction = timeline.playing, timeline:speed(), timeline.direction
+	state.first, state.head, state.playhead, state.framesPerSecond = first, head, timeline.playhead, Game.gameSpeed
+	state.hover, state.hoverValue, state.hoverX = ui.dragging and 'track' or hover, value, x
+	Panel.drawFrame(gl, viewX, viewY, max(2, floor(FRAME_PIXELS * uiScale + 0.5)))
+	Panel.draw(gl, font, currentLayout(), state)
+end
+
+function widget:IsAbove(x, y)
+	if not stage or not (timeline.rewinding or Config.showChip) then
+		return false
+	end
+	return Panel.hit(currentLayout(), x, y) ~= nil
+end
+
+local function seekToCursor(x)
+	local first, head = range()
+	if first then
+		timeline:seek(Panel.frameAt(currentLayout(), x, first, head), first, head)
+	end
+end
+
+function widget:MousePress(x, y, button)
+	if button ~= 1 or not stage or not (timeline.rewinding or Config.showChip) then
+		return false
+	end
+	local name, value = Panel.hit(currentLayout(), x, y)
+	if not name then
+		return false
+	end
+	if name == 'chip' then
+		enter()
+	elseif name == 'play' then
+		timeline:toggle()
+	elseif name == 'live' then
+		leave()
+	elseif name == 'track' then
+		ui.dragging = true
+		seekToCursor(x)
+	elseif name == 'menu' then
+		if value == 'reverse' then
+			timeline:reverse()
+		else
+			timeline:setSpeed(value)
+		end
+	end
+	return true
+end
+
+function widget:MouseMove(x)
+	if ui.dragging then
+		seekToCursor(x)
+	end
+end
+
+function widget:MouseRelease()
+	ui.dragging = false
+	return false
+end
+
+-- The wheel over the bar steps a second.
+function widget:MouseWheel(up)
+	if not timeline.rewinding then
+		return false
+	end
+	local x, y = Spring.GetMouseState()
+	if not Panel.hit(currentLayout(), x, y) then
+		return false
+	end
+	step(up and 1 or -1)
+	return true
+end
+
+function widget:ViewResize()
+	viewX, viewY = Spring.GetViewGeometry()
+	uiScale = viewY / 1440 * Spring.GetConfigFloat('ui_scale', 1)
+	font = WG.fonts and WG.fonts.getFont(2) or nil
+	layout = nil
+	deleteChip()
+	if stage then
+		stage:resize()
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Start and end
+--------------------------------------------------------------------------------
+
+function widget:Initialize()
+	for unitDefID, unitDef in pairs(UnitDefs) do
+		mobileDef[unitDefID] = not unitDef.isImmobile
+		heightDef[unitDefID] = unitDef.height or 20
+		ignoredDef[unitDefID] = unitDef.customParams.not_drawn and true or nil
+		unfoldingDef[unitDefID] = unitDef.canFly or (unitDef.isImmobile and (unitDef.activateWhenBuilt or unitDef.onOffable))
+	end
+	-- The trees of the game's unit shader: marked in their def, or in its list of older map features.
+	local listed, knownTrees = pcall(VFS.Include, 'modelmaterials_gl4/known_feature_trees.lua')
+	knownTrees = listed and type(knownTrees) == 'table' and knownTrees or {}
+	for featureDefID, featureDef in pairs(FeatureDefs) do
+		local params = featureDef.customParams
+		treeDef[featureDefID] = ((params and params.treeshader == 'yes') or knownTrees[featureDef.name]) and true or nil
+	end
+	-- The same shader marks the pixels of a unit, since October 2026. The stage needs the mark to wipe the
+	-- live units and leave the trees; without it the wipe takes both.
+	local read, unitShader = pcall(VFS.LoadFile, 'modelmaterials_gl4/templates/cus_gl4.frag.glsl')
+	local unitPixelsMarked = read and type(unitShader) == 'string' and unitShader:find('float(outlineID & 255u) / 255.0, 1.0,', 1, true) ~= nil
+	local gravity = Game.gravity / (Game.gameSpeed * Game.gameSpeed)
+	for weaponDefID, weaponDef in pairs(WeaponDefs) do
+		weaponProfile[weaponDefID] = Ballistics.profile(weaponDef, gravity) or false
+	end
+	for _, teamID in ipairs(Spring.GetTeamList()) do
+		local _, _, _, isAI = Spring.GetTeamInfo(teamID, false)
+		aiTeam[teamID] = isAI or teamID == Spring.GetGaiaTeamID() or (Spring.GetTeamLuaAI(teamID) or '') ~= ''
+	end
+	local function weapon(weaponDefID)
+		return weaponProfile[weaponDefID] or nil
+	end
+
+	local minHeight, maxHeight = Spring.GetGroundExtremes()
+	codec = Codec.new(Game.mapSizeX, Game.mapSizeZ, minHeight, maxHeight)
+	history = History.new({
+		maxBytes = Config.maxMegabytes * 1048576,
+		pack = function(array, count)
+			if count == 0 then
+				return ''
+			end
+			array[count + 1] = nil -- VFS.PackU16 stops at the first hole
+			return VFS.PackU16(array)
+		end,
+		unpack = function(packed)
+			return VFS.UnpackU16(packed, 1, -1)
+		end,
+	})
+	recorder = Recorder.new({
+		history = history,
+		codec = codec,
+		frame = Spring.GetGameFrame(),
+		engine = {
+			position = Spring.GetUnitPosition,
+			heading = Spring.GetUnitHeading,
+			health = function(unitID)
+				local health, maxHealth, _, _, build = spGetUnitHealth(unitID)
+				if health then
+					return maxHealth > 0 and health / maxHealth or 1, build
+				end
+			end,
+		},
+		defs = {
+			mobile = function(unitDefID) return mobileDef[unitDefID] end,
+			height = function(unitDefID) return heightDef[unitDefID] or 20 end,
+			weapon = weapon,
+			flight = Ballistics.flight,
+		},
+	})
+	-- The engine sets a unit active when it takes off or starts to work; that starts the script which
+	-- unfolds it.
+	poses = Poses.new({
+		active = Spring.GetUnitIsActive,
+		pieceCount = function(unitID) return #Spring.GetUnitPieceList(unitID) end,
+		matrix = Spring.GetUnitPieceMatrix,
+	})
+	timeline = Timeline.new({ framesPerSecond = Game.gameSpeed })
+	local made, result = pcall(Stage.new, { weapon = weapon, arc = Ballistics.arc, poses = poses, unitPixelsMarked = unitPixelsMarked })
+	if made then
+		stage = result
+		view = View.new(history, codec, stage)
+	else
+		Spring.Echo('Game Rewind: recording only, the rewind cannot be drawn: ' .. tostring(result))
+	end
+
+	widget:ViewResize()
+	readView()
+	lookAgain()
+	for name, action in pairs(ACTIONS) do
+		widgetHandler:AddAction(name, action, nil, 'p')
+	end
+end
+
+function widget:Shutdown()
+	if timeline then
+		leave()
+	end
+	for name in pairs(ACTIONS) do
+		widgetHandler:RemoveAction(name)
+	end
+	deleteChip()
+	if stage then
+		stage:delete()
+	end
+end
+
+function widget:GetConfigData()
+	return { showChip = Config.showChip }
+end
+
+function widget:SetConfigData(data)
+	if data and data.showChip ~= nil then
+		Config.showChip = data.showChip
+	end
+end

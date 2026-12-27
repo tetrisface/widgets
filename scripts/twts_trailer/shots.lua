@@ -147,14 +147,11 @@ return function(d)
 	local PanelView = d.upvalue(widget.DrawScreen, 'PanelView')
 	local function rowsJson()
 		local parts = {}
-		local rects = {}
-		for _, t in ipairs(d.layout().targets) do
-			if t.kind == 'row' then rects[#rects + 1] = t end
-		end
-		for i, row in ipairs(PanelView().rows) do
-			local r = rects[i]
-			if r and (row.team_id == d.GARY or row.team_id == d.LARRY) then
-				parts[#parts + 1] = string.format('"%s":{"rank":%d,"rect":[%d,%d,%d,%d]}', row.team_id == d.GARY and 'gary' or 'larry', i, r.x1, r.y1, r.x2, r.y2)
+		local rows = PanelView().rows
+		for _, r in ipairs(d.layout().rows) do
+			local row = rows[r.index]
+			if row and (row.team_id == d.GARY or row.team_id == d.LARRY) then
+				parts[#parts + 1] = string.format('"%s":{"rank":%d,"rect":[%d,%d,%d,%d]}', row.team_id == d.GARY and 'gary' or 'larry', r.index, r.x1, r.y1, r.x2, r.y2)
 			end
 		end
 		return '"rows":{' .. table.concat(parts, ',') .. '}'
