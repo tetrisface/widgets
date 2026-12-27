@@ -52,6 +52,8 @@ function widget:DrawWorldPreUnit()
 		return
 	end
 
+	-- The game's Start Boxes widget leaves the map's depth texture on, which tints the rings
+	gl.Texture(false)
 	gl.DepthTest(false)
 	gl.LineWidth(2)
 	gl.Color(0.3, 0.8, 1, 0.8)

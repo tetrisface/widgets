@@ -679,7 +679,7 @@ function Economy:step(untilTime)
 end
 
 -- Asks every idle builder for its order. A construction turret helps without being asked.
-function Economy:dispatch(decide)
+function Economy:dispatch(decide, pause)
 	if not self.changed then
 		return
 	end
@@ -696,6 +696,9 @@ function Economy:dispatch(decide)
 			if not self:assign(builder, token) and not isTurret then
 				self:assign(builder, decide(self, builder, token))
 			end
+			if pause then
+				pause()
+			end
 		end
 		i = i + 1
 	end
@@ -704,10 +707,11 @@ end
 --- Plays the economy to a time. Idle builders get their orders from `decide(economy, builder,
 --- refused)`, which returns a def id to build, Economy.ASSIST or Economy.WAIT; `refused` is the
 --- order it gave before, when the builder could not follow it.
---- @param pause function|nil Called after every event, so a caller can spread the work over time
+--- @param pause function|nil Called after every event and every builder asked, so a caller can
+---   spread the work over time
 function Economy:run(untilTime, decide, pause)
 	while true do
-		self:dispatch(decide)
+		self:dispatch(decide, pause)
 		-- An order given now can start a job at once and so leave another builder able to help.
 		if not self.changed then
 			if self.time >= untilTime - EPSILON then

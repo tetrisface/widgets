@@ -21,13 +21,15 @@ for _, def in pairs(UnitDefs) do
 	UnitDefNames[def.name] = def
 end
 
-local game, circles, removed
+local game, circles, removed, texture
 
 gl = {
 	Color = function() end,
 	DepthTest = function() end,
 	LineWidth = function() end,
+	Texture = function(value) texture = value end,
 	DrawGroundCircle = function(x, _, z, radius)
+		assertEqual(texture, false, 'a texture left on by another widget tints the rings')
 		circles[#circles + 1] = string.format('%d,%d r%d', x, z, radius)
 	end,
 }
@@ -54,6 +56,8 @@ end
 
 local function drawn()
 	circles = {}
+	-- The game's Start Boxes widget draws first and leaves the map's depth texture on
+	texture = '$map_gbuffer_zvaltex'
 	widget:DrawWorldPreUnit()
 	return table.concat(circles, ' | ')
 end

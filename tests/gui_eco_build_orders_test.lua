@@ -284,6 +284,28 @@ test('orders past the window, or past the plays a walk may take, are left to the
 	eq(short.economy.time, 240, 'and still plays to the horizon')
 end)
 
+-- One play of a big game runs for seconds, and one event in it can ask a thousand builders: held
+-- in one frame, either freezes the game.
+test('a play pauses after every event and every builder it asks, the first play of a walk too', function()
+	local step, events, most = Economy.step, 0, 0
+	Economy.step = function(...)
+		events = events + 1
+		most = math.max(most, events)
+		return step(...)
+	end
+	local ok, message = pcall(Planner.walk, opening(), {}, { horizon = 240, plays = 5, pause = function() events = 0 end })
+	Economy.step = step
+	eq(ok, true, tostring(message))
+	eq(most, 1, 'events between two pauses')
+
+	local units, pauses = {}, 0
+	for i = 1, 50 do
+		units[i] = { def = CON }
+	end
+	economy({ units = units }):run(0, orders(), function() pauses = pauses + 1 end)
+	eq(pauses, 50, 'pauses while 50 builders get their first order')
+end)
+
 test('the steps name what is built, and for a helper what it helps with', function()
 	local start = economy({ units = { { def = COM }, { def = CON } } })
 	start.log = {}

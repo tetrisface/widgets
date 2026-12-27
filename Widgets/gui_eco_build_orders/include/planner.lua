@@ -52,12 +52,10 @@ local function follow(queues, shiftedKey, shift)
 end
 
 --- Plays a plan from the start state.
---- @param keepLog boolean Record every order in the result's `log`
+--- @param pause function|nil Economy:run's
 --- @return table The economy at the horizon
-function Planner.play(start, queues, untilTime, keepLog)
-	local economy = start:clone()
-	economy.log = keepLog and {} or nil
-	return economy:run(untilTime, follow(queues))
+function Planner.play(start, queues, untilTime, pause)
+	return start:clone():run(untilTime, follow(queues), pause)
 end
 
 -- The orders as they were given, per builder: the plan in full, with the rule of thumb's part.
@@ -101,7 +99,7 @@ function Planner.walk(start, queues, settings)
 	local maxPlays = settings.plays or math.huge
 	queues = copyQueues(queues)
 	local plays = 1
-	local bestScore = Planner.score(Planner.play(start, queues, untilTime), horizon)
+	local bestScore = Planner.score(Planner.play(start, queues, untilTime, pause), horizon)
 
 	-- Plays the economy on from this order with one change to the builder's queue. Every try
 	-- plays in the same copy: its result is read before the next one starts.
