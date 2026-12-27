@@ -227,6 +227,7 @@ local function placeButton()
 		return
 	end
 	button = placed
+	WG.unit_comparison = { right = button[3] } -- where the next button in the free area can start
 	stale = true
 	drawButton()
 	if WG.guishader then
@@ -417,6 +418,7 @@ function widget:MouseWheel(up)
 end
 
 function widget:Shutdown()
+	WG.unit_comparison = nil
 	if WG.guishader then
 		WG.guishader.RemoveDlist(NAME .. '_button')
 		WG.guishader.RemoveRect(NAME)
