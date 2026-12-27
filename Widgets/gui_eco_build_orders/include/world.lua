@@ -10,7 +10,11 @@ local WAKE_SECONDS = 3 -- the commander stands paralyzed this long after the sta
 local SITE_REACH = 60 -- elmos from a site's middle within which a building stands on it
 local MAX_SITES = 40 -- the nearest ones; more only slow the search
 local NO_LAVA = -90000 -- the game publishes a lava level far below this in games without lava
-local QUICK_START_ENERGY = 400 -- energy quick start takes from the stock at the start (game_quick_start.lua)
+-- Quick start (game_quick_start.lua): it builds what the start unit has been told to build, a
+-- little after this frame, and takes this much energy from the stock for it.
+local QUICK_START_FRAMES = 61
+local QUICK_START_ENERGY = 400
+local PAD_FRAMES = 150 -- the start unit's turret stands by this frame (game_commander_builder.lua)
 local MIN_CELL, MAX_CELLS = 64, 128 -- the ground is walked in squares this small, at most this many a side
 
 -- The mod options a setup is told apart by: with other values the same build order gives another economy.
@@ -160,8 +164,9 @@ local function siteAt(sites, kind, x, z)
 	end
 end
 
--- The construction turret the game puts next to a start unit and has guard it, when the game is
--- set up to; nil else.
+-- The construction turret the game puts next to a start unit, when the game is set up to; nil
+-- else. It helps with all that is built in its long reach, like any construction turret: the
+-- guard order the game gives it at first is not all it does.
 local function padOf(game, startUnit)
 	local enabled = (game.modOptions or {}).commanderbuildersenabled
 	local pad = (game.unitDefs[startUnit].customParams or {}).spawnpad_unit
@@ -169,8 +174,8 @@ local function padOf(game, startUnit)
 	return padDef and padDef.id or nil
 end
 
--- The game's quick start as it stands: before the start its budget and the first factory's
--- discount, later the discount while no factory has taken it. nil in a game without it.
+-- The game's quick start as it stands: its budget until the game has spent it, and the first
+-- factory's discount while no factory has taken it. nil in a game without it.
 local function quickStart(game, teamID, frame)
 	local spring, mode = game.spring, (game.modOptions or {}).quick_start
 	local budget = spring.GetGameRulesParam('quickStartBudgetBase')
@@ -180,7 +185,7 @@ local function quickStart(game, teamID, frame)
 	local discount = mode ~= 'enabled' and not spring.GetTeamRulesParam(teamID, 'quickStartFactoryDiscountUsed')
 		and spring.GetGameRulesParam('quickStartFactoryDiscountAmount') or 0
 	return {
-		budget = frame < 1 and mode ~= 'factory_discount_only' and budget or 0,
+		budget = frame <= QUICK_START_FRAMES and mode ~= 'factory_discount_only' and budget or 0,
 		range = game.quickRange or 0,
 		discount = discount < math.huge and discount or 0,
 	}
@@ -188,7 +193,7 @@ end
 
 --- @param game table { spring = Spring, unitDefs = UnitDefs, unitDefNames = UnitDefNames,
 ---   metalSpots, geoSpots = lists of { x, z, worth }, modOptions = Spring.GetModOptions(), isPvE,
----   mapSize = { x, z } in elmos, horizon = seconds the plan looks ahead, guardCommand = CMD.GUARD,
+---   mapSize = { x, z } in elmos, horizon = seconds the plan looks ahead,
 ---   quickRange = elmos from the start within which quick start builds, cache = a table the caller
 ---   keeps for the game }
 --- @param catalogFor function (roots) -> Catalog.new result for these def ids
@@ -199,13 +204,15 @@ function World.start(game, catalogFor)
 	local teamID = spring.GetMyTeamID()
 	local frame = spring.GetGameFrame()
 	local baseX, _, baseZ = spring.GetTeamStartPosition(teamID)
-	if not baseX or baseX <= 0 then
+	local startUnit = tonumber(spring.GetTeamRulesParam(teamID, 'startUnit'))
+	if not baseX or baseX <= 0 or frame < 1 and not game.unitDefs[startUnit] then
 		return nil
 	end
 	local metal, metalStorage = spring.GetTeamResources(teamID, 'metal')
 	local energy, energyStorage = spring.GetTeamResources(teamID, 'energy')
 	local start = {
-		time = frame / GAME_SPEED,
+		-- The start unit stands paralyzed through the first seconds.
+		time = math.max(frame / GAME_SPEED, WAKE_SECONDS),
 		metal = metal, energy = energy, metalStorage = metalStorage, energyStorage = energyStorage,
 		base = { x = baseX, z = baseZ },
 		units = {}, jobs = {}, unitIDs = {},
@@ -216,26 +223,15 @@ function World.start(game, catalogFor)
 	}
 	start.sites = sitesOf(game, teamID, start.base, frame)
 	start.quick = quickStart(game, teamID, frame)
-
-	if frame < 1 then
-		local startUnit = tonumber(spring.GetTeamRulesParam(teamID, 'startUnit'))
-		if not game.unitDefs[startUnit] then
-			return nil
-		end
-		local pad = padOf(game, startUnit)
-		start.time = WAKE_SECONDS
-		start.catalog = catalogFor({ startUnit, pad })
-		start.units[1] = { def = startUnit, x = baseX, z = baseZ, quick = true }
-		if start.quick and start.quick.budget > 0 then -- the budget is paid for out of the stock
-			start.metal = math.max(0, metal - (spring.GetGameRulesParam('quickStartMetalDeduction') or 0))
-			start.energy = math.max(0, energy - QUICK_START_ENERGY)
-		end
-		start.units[2] = pad and { def = pad, x = baseX, z = baseZ, guard = 1 } or nil
-		return start
+	local hasBudget = start.quick ~= nil and start.quick.budget > 0
+	if hasBudget then -- the budget is paid for out of the stock when the game spends it
+		start.metal = math.max(0, metal - (spring.GetGameRulesParam('quickStartMetalDeduction') or 0))
+		start.energy = math.max(0, energy - QUICK_START_ENERGY)
 	end
 
-	-- The oldest unit first, so a builder keeps its number from one reading to the next.
-	local unitIDs = spring.GetTeamUnits(teamID)
+	-- The oldest unit first, so a builder keeps its number from one reading to the next. Before
+	-- the start there is none yet: the start unit will stand on the start position.
+	local unitIDs = frame >= 1 and spring.GetTeamUnits(teamID) or {}
 	table.sort(unitIDs)
 	local roots, known, building, jobOf = {}, {}, {}, {}
 	for _, unitID in ipairs(unitIDs) do
@@ -247,6 +243,13 @@ function World.start(game, catalogFor)
 			roots[#roots + 1] = defID
 		end
 	end
+	if frame < 1 then
+		roots[1] = startUnit
+	end
+	-- The start unit's turret comes a few seconds into the game.
+	local pad = frame <= PAD_FRAMES and game.unitDefs[startUnit] and padOf(game, startUnit)
+	pad = pad and not known[pad] and pad or nil
+	roots[#roots + 1] = pad
 	local catalog = catalogFor(roots)
 	start.catalog = catalog
 	for _, unitID in ipairs(unitIDs) do
@@ -257,7 +260,7 @@ function World.start(game, catalogFor)
 			jobOf[unitID] = #start.jobs
 		end
 	end
-	local born, indexOf, guarded = {}, {}, {}
+	local born = {}
 	for _, unitID in ipairs(unitIDs) do
 		local option = catalog.options[spring.GetUnitDefID(unitID)]
 		if option and not building[unitID] then
@@ -266,22 +269,18 @@ function World.start(game, catalogFor)
 				def = option.id, x = x, z = z,
 				site = option.site and siteAt(start.sites, option.site, x, z),
 				job = option.buildPower > 0 and jobOf[spring.GetUnitIsBuilding(unitID)] or nil,
+				quick = hasBudget and option.id == startUnit or nil,
 			}
-			indexOf[unitID] = #start.units
 			if option.buildPower > 0 then
 				born[option.id] = (born[option.id] or 0) + 1
 				start.unitIDs[option.name .. '#' .. born[option.id]] = unitID
 			end
-			-- A turret with a guard order helps the unit it guards and nothing else.
-			local order = option.assists and not option.speed and (spring.GetUnitCommands(unitID, 1) or {})[1]
-			if order and order.id == game.guardCommand then
-				guarded[#start.units] = order.params[1]
-			end
 		end
 	end
-	for index, unitID in pairs(guarded) do
-		start.units[index].guard = indexOf[unitID]
+	if frame < 1 then
+		start.units[1] = { def = startUnit, x = baseX, z = baseZ, quick = hasBudget or nil }
 	end
+	start.units[#start.units + 1] = pad and { def = pad, x = baseX, z = baseZ } or nil
 	return start
 end
 

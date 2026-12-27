@@ -4,8 +4,13 @@
 # -Sight own: a team sees what its planes see. -Sight radar: each team also has a radar tower that
 # covers the field, so it knows where the enemy planes are before it sees them. -Sight all: both
 # teams see the whole map.
+# -Replay takes the mod options, tweaks included, from a replay: the planes are then those of
+# the game that replay is of.
+# A second run at the same time needs a -Port and a -Work folder of its own.
 # The engine writes into a folder of its own (per mode) and only reads the game, the map and the
 # engine from the installed client. It runs at low priority: a game may be running.
+# -Priority Normal is for a run next to a game that is watched, not played: at the default,
+# the engine gets almost no processor time then.
 param(
 	[Parameter(Mandatory)][ValidateSet('with', 'without')][string]$Mode,
 	[int]$Battles = 20,
@@ -16,6 +21,9 @@ param(
 	[int]$Seed = 1,
 	[int]$Speed = 2,
 	[ValidateSet('own', 'radar', 'all')][string]$Sight = 'own',
+	[ValidateSet('BelowNormal', 'Normal')][string]$Priority = 'BelowNormal',
+	[string]$Replay,
+	[int]$Port = 8453,
 	[string]$Data = "$env:LOCALAPPDATA\modlobby\data",
 	[string]$Engine = "$env:LOCALAPPDATA\modlobby\data\engine\2026.09.03",
 	[string]$Game = "$env:USERPROFILE\git\Beyond-All-Reason",
@@ -43,16 +51,27 @@ return { battles = $Battles, count = $Count, enemyCount = $EnemyCount, unit = '$
 	spread = 25, apart = 3600, maxFrames = 5400, radar = $(if ($Sight -eq 'radar') { "'armrad'" } else { 'false' }) }
 "@ | Set-Content "$Work\LuaUI\overkill_air_config.lua"
 
-$script = Get-Content -Raw "$PSScriptRoot\overkill_air_startscript.txt"
+$script = (Get-Content -Raw "$PSScriptRoot\overkill_air_startscript.txt") -replace 'HostPort=\d+', "HostPort=$Port"
 if ($Sight -eq 'all') {
 	$script = $script -replace '1:cheat\|', '1:cheat|3:globallos|'
+}
+if ($Replay) {
+	# A replay is gzip: a header, then the start script of its game.
+	$reader = [System.IO.BinaryReader]::new([System.IO.Compression.GZipStream]::new([System.IO.File]::OpenRead($Replay), [System.IO.Compression.CompressionMode]::Decompress))
+	$header = $reader.ReadBytes(352)
+	[void]$reader.ReadBytes([BitConverter]::ToInt32($header, 20) - 352)
+	$played = [System.Text.Encoding]::UTF8.GetString($reader.ReadBytes([BitConverter]::ToInt32($header, 304)))
+	$reader.Dispose()
+	$options = [regex]::Match($played, '(?is)\[modoptions\]\s*\{([^{}]*)\}').Groups[1].Value
+	$options = [regex]::Replace($options, '(?im)^\s*(debugcommands|deathmode)=[^;]*;\s*', '')
+	$script = [regex]::Replace($script, '(?s)\[MODOPTIONS\]\s*\{', { param($found) $found.Value + "`n" + $options })
 }
 $script | Set-Content "$Work\script.txt"
 
 $process = Start-Process -FilePath "$Engine\spring-headless.exe" -PassThru -NoNewWindow `
 	-RedirectStandardOutput "$Work\stdout.txt" -RedirectStandardError "$Work\stderr.txt" `
 	-ArgumentList '--isolation', '--write-dir', "`"$Work`"", "`"$Work\script.txt`""
-$process.PriorityClass = 'BelowNormal'
+$process.PriorityClass = $Priority
 $process.WaitForExit()
 
 $lines = Select-String -Path "$Work\infolog.txt" -Pattern 'OVERKILL_AIR' | ForEach-Object { $_.Line -replace '^.*OVERKILL_AIR ', '' }

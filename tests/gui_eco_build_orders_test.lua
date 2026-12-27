@@ -178,14 +178,6 @@ test('a construction turret helps what is built in its reach without an order', 
 	end
 end)
 
-test('a turret that guards a builder helps with that builder\'s job only', function()
-	local units = { { def = COM }, { def = CON }, { def = NANO, guard = 2 } }
-	local commanderBuilds = economy({ units = units }):run(9, orders(SOLAR, Economy.WAIT))
-	near(commanderBuilds.energyIncome, 30, 'no help for the commander: 3000 / 300 seconds')
-	local constructorBuilds = economy({ units = units }):run(11, orders(Economy.WAIT, SOLAR))
-	near(constructorBuilds.energyIncome, 50, 'help for the constructor: 3000 / 300 seconds, not 30')
-end)
-
 test('quick start builds at once what its budget pays, and the first factory at its discount', function()
 	-- A solar collector costs 150 metal + 3000 build time / 300 = 160 of the budget.
 	local played = economy({ units = { { def = COM, quick = true } }, quick = { budget = 300, range = 600, discount = 500 } })
@@ -337,8 +329,8 @@ print('world')
 
 local World = dofile(ROOT .. 'world.lua')
 
--- A game with the listed units: { def, x, z, team = 0, progress, building = id of the unit it builds,
--- guards = id of the unit it guards }. `rules`: game rules params, for the lava.
+-- A game with the listed units: { def, x, z, team = 0, progress, building = id of the unit it builds }.
+-- `rules`: game rules params, for the lava and quick start.
 local function fakeSpring(frame, units, resources, rules)
 	local function unit(unitID)
 		return units[unitID]
@@ -364,7 +356,6 @@ local function fakeSpring(frame, units, resources, rules)
 		GetUnitPosition = function(unitID) return unit(unitID).x, 0, unit(unitID).z end,
 		GetUnitHealth = function(unitID) return 1, 1, 0, 0, unit(unitID).progress or 1 end,
 		GetUnitIsBuilding = function(unitID) return unit(unitID).building end,
-		GetUnitCommands = function(unitID) return unit(unitID).guards and { { id = 25, params = { unit(unitID).guards } } } or {} end,
 		-- A strait between the two starts, and low ground around the second spot.
 		GetGroundHeight = function(x) return x >= 2000 and x < 2400 and -50 or x >= 1400 and x < 1600 and 30 or 100 end,
 		GetGameRulesParam = function(key) return rules and rules[key] end,
@@ -421,9 +412,16 @@ test('before the start it reads the quick start budget, and later the discount t
 	eq(start.metal, 2200, 'the stock without what the budget costs')
 	eq(start.energy, 2600, 'in energy too')
 	eq(start.units[1].quick, true, 'the start unit spends it')
+	game.spring = fakeSpring(40, { [11] = { def = COM, x = 1000, z = 1000 } }, { metal = 3000, energy = 3000 }, rules)
+	local early = World.start(game, catalogFor)
+	eq(early.quick.budget, 2400, 'the budget is still there in the first two seconds of the game')
+	eq(early.units[1].quick, true, 'for the start unit, which now stands')
+	eq(early.metal, 2200, 'and the stock will pay for it')
+	eq(early.time, 3, 'the start unit wakes at second three')
 	game.spring = fakeSpring(900, { [11] = { def = COM, x = 1000, z = 1000 } }, { metal = 500, energy = 500 }, rules)
 	local later = World.start(game, catalogFor)
-	eq(later.quick.budget, 0, 'no budget once the game runs')
+	eq(later.quick.budget, 0, 'no budget once the game has spent it')
+	eq(later.units[1].quick, nil, 'so no unit spends it')
 	eq(later.quick.discount, 430, 'the discount until a factory took it')
 	eq(later.metal, 500, 'and the stock as it is')
 	eq(World.start({ spring = fakeSpring(0, {}, { metal = 1000, energy = 1000 }), unitDefs = UNIT_DEFS, metalSpots = SPOTS }, catalogFor).quick, nil, 'none in a game without quick start')
@@ -436,12 +434,15 @@ test('the turret a game puts next to the start unit is in the plan from the star
 	}
 	local start = World.start(game, catalogFor)
 	eq(start.units[2].def, PAD, 'the turret')
-	eq(start.units[2].guard, 1, 'guards the start unit')
 	local played = Economy.new(start.catalog, start)
 	played.rules.placeSeconds = 0
 	played:run(3 + 2.4, orders(SOLAR))
-	near(played.energyIncome, 50, 'and helps it: 3000 / 1300 seconds')
-	game.modOptions = {}
+	near(played.energyIncome, 50, 'and helps with what is built in its reach: 3000 / 1300 seconds')
+	game.spring = fakeSpring(40, { [11] = { def = COM, x = 1000, z = 1000 } }, { metal = 1000, energy = 1000 })
+	eq(#World.start(game, catalogFor).units, 2, 'also in the first seconds of the game, before it stands')
+	game.spring = fakeSpring(900, { [11] = { def = COM, x = 1000, z = 1000 } }, { metal = 1000, energy = 1000 })
+	eq(#World.start(game, catalogFor).units, 1, 'later only when it stands')
+	game.spring, game.modOptions = fakeSpring(0, {}, { metal = 1000, energy = 1000 }), {}
 	eq(#World.start(game, catalogFor).units, 1, 'not in a game without it')
 end)
 
@@ -453,14 +454,13 @@ test('in a running game it reads units, jobs and who works on them', function()
 		[14] = { def = SOLAR, x = 1050, z = 1000, progress = 0.5 },
 		[15] = { def = MEX, x = 1500, z = 1000, team = 1 },
 		[16] = { def = TURRET, x = 900, z = 1000 },
-		[17] = { def = NANO, x = 1000, z = 1000, guards = 13 },
+		[17] = { def = NANO, x = 1000, z = 1000 },
 	}
 	local spring = fakeSpring(900, units, { metal = 100, energy = 200 })
-	local start = World.start({ spring = spring, unitDefs = UNIT_DEFS, metalSpots = SPOTS, guardCommand = 25 }, catalogFor)
+	local start = World.start({ spring = spring, unitDefs = UNIT_DEFS, metalSpots = SPOTS }, catalogFor)
 	eq(start.time, 30, 'game time')
 	eq(#start.sites, 1, 'the spot a teammate built on is left out')
-	eq(#start.units, 4, 'commander, extractor, constructor and its turret; the gun turret is no economy')
-	eq(start.units[4].guard, 3, 'the turret guards the constructor')
+	eq(#start.units, 4, 'commander, extractor, constructor and construction turret; the gun turret is no economy')
 	eq(start.jobs[1].def, SOLAR, 'the solar collector under way')
 	eq(start.unitIDs['com#1'], 11, 'the commander by its key')
 	local played = Economy.new(start.catalog, start)
@@ -504,7 +504,6 @@ local function startGame()
 	_G.GL = { QUADS = 7 }
 	_G.Game = { windMin = 0, windMax = 20, tidal = 20, mapName = 'Test Map', mapSizeX = 4096, mapSizeZ = 4096 }
 	_G.UnitDefs, _G.UnitDefNames = UNIT_DEFS, {}
-	_G.CMD = { GUARD = 25 }
 	_G.BAR = { Utilities = { Gametype = { IsPvE = function() return false end } } }
 	_G.WG = {
 		fonts = { getFont = function() return fontMock end },

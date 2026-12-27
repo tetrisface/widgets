@@ -115,7 +115,7 @@ local function readStart()
 		metalSpots = finder.metalSpotsList, geoSpots = finder.geoSpotsList,
 		modOptions = Spring.GetModOptions(), isPvE = BAR.Utilities.Gametype.IsPvE(),
 		mapSize = { x = Game.mapSizeX, z = Game.mapSizeZ }, horizon = chosen.minutes * 60,
-		guardCommand = CMD.GUARD, quickRange = quickRange(), cache = walkable,
+		quickRange = quickRange(), cache = walkable,
 	}, catalogFor)
 end
 

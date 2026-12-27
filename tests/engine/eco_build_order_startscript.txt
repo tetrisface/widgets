@@ -10,7 +10,7 @@
 	FixedRNGSeed=1;
 	[MODOPTIONS]
 	{
-		debugcommands=1:cheat|30:runtestsheadless eco_build_order;
+		debugcommands=1:cheat|5:devlua 1|30:runtestsheadless eco_build_order;
 		deathmode=neverend;
 	}
 	[ALLYTEAM0]

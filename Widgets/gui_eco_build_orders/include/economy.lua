@@ -76,9 +76,8 @@ end
 
 --- @param catalog table Catalog.new result
 --- @param start table { time, metal, energy, metalStorage, energyStorage, base = { x, z },
----   units = { { def, x, z, site = index of the site it stands on, job = index of the job it works on,
----   guard = index of the unit it guards }, ... } finished units,
----   jobs = { { def, x, z, progress, site }, ... } what is being built,
+---   units = { { def, x, z, site = index of the site it stands on, job = index of the job it works on }, ... }
+---   finished units, jobs = { { def, x, z, progress, site }, ... } what is being built,
 ---   sites = { { kind, x, z, worth, level = 0 }, ... }, rules = overrides of Economy.RULES,
 ---   quick = { budget, range, discount } the game's quick start: a budget that builds at once what
 ---   the units marked `quick = true` are told to build within the range of the base, and what the
@@ -135,23 +134,17 @@ function Economy.new(catalog, start)
 			end
 		end
 	end
-	local builderOf = {} -- by index in start.units
-	for i, unit in ipairs(start.units or {}) do
+	for _, unit in ipairs(start.units or {}) do
 		local option = catalog.options[unit.def]
 		if option then
 			self:add(option, unit.x or self.base.x, unit.z or self.base.z, unit.site)
 			if option.buildPower > 0 then
-				builderOf[i] = self.builders[#self.builders]
-				builderOf[i].quick = unit.quick
+				local builder = self.builders[#self.builders]
+				builder.quick = unit.quick
 				if jobs[unit.job] then
-					join(self, builderOf[i], jobs[unit.job])
+					join(self, builder, jobs[unit.job])
 				end
 			end
-		end
-	end
-	for i, unit in ipairs(start.units or {}) do
-		if builderOf[i] and builderOf[unit.guard] then
-			builderOf[i].guard = builderOf[unit.guard].index
 		end
 	end
 	return self
@@ -348,13 +341,7 @@ function Economy:site(builder, option)
 end
 
 -- The job a builder helps most: the one with the most seconds left, among those it reaches.
--- A builder that guards another one helps with that one's job only.
 local function bestJob(self, builder, option)
-	if builder.guard then
-		local guarded = self.builders[builder.guard]
-		local job = guarded.state == 'build' and findJob(self, guarded.job)
-		return job and job.id ~= builder.job and reaches(option, builder, job.x, job.z) and job or nil
-	end
 	local best, bestLeft
 	for i = 1, #self.jobs do
 		local job = self.jobs[i]
@@ -506,7 +493,7 @@ function Economy:assign(builder, token)
 		self.quick.discount = discount > 0 and 0 or self.quick.discount
 		self.changed = true
 		if builder.entry then
-			builder.entry.started = self.time
+			builder.entry.started, builder.entry.quick = self.time, share
 		end
 		if share >= 1 then
 			if builder.entry then
@@ -702,7 +689,7 @@ function Economy:dispatch(decide)
 		local builder = self.builders[i]
 		if builder.state == 'idle' then
 			local option = self.catalog.options[builder.def]
-			local isTurret = builder.guard or not option.speed and not option.factory and #option.builds == 0
+			local isTurret = not option.speed and not option.factory and #option.builds == 0
 			local token = isTurret and ASSIST or decide(self, builder)
 			-- An order that cannot be followed is asked for once more. A builder left without one
 			-- stands until something changes.

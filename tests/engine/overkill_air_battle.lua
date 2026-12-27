@@ -44,6 +44,8 @@ local function deploy(battle)
 		end
 		local centerX, centerZ = Game.mapSizeX / 2, Game.mapSizeZ / 2
 		local westTeam = locals.battle % 2
+		-- Lava burns a plane below its level, and the groups may start over sea.
+		local floor = (Spring.GetGameRulesParam('lavaLevel') or -math.huge) + 100
 		local created = { [0] = {}, [1] = {} }
 		for i = 1, math.max(locals.counts[0], locals.counts[1]) do
 			for turn = 0, 1 do
@@ -52,7 +54,7 @@ local function deploy(battle)
 					local side = team == westTeam and -1 or 1
 					local angle, away = random() * 2 * math.pi, math.sqrt(random() * locals.counts[team]) * locals.spread
 					local x, z = centerX + side * locals.apart / 2 + math.cos(angle) * away, centerZ + math.sin(angle) * away
-					local unitID = Spring.CreateUnit(locals.names[team], x, Spring.GetGroundHeight(x, z), z, side == -1 and 'e' or 'w', team)
+					local unitID = Spring.CreateUnit(locals.names[team], x, math.max(Spring.GetGroundHeight(x, z), floor), z, side == -1 and 'e' or 'w', team)
 					created[team][#created[team] + 1] = unitID
 				end
 			end

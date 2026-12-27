@@ -7,10 +7,11 @@
 	RecordDemo=0;
 	MyPlayerName=TestRunner;
 	IsHost=1;
+	HostPort=8453;
 	FixedRNGSeed=1;
 	[MODOPTIONS]
 	{
-		debugcommands=1:cheat|30:runtestsheadless overkill_air;
+		debugcommands=1:cheat|15:devlua 1|90:runtestsheadless overkill_air;
 		deathmode=neverend;
 	}
 	[ALLYTEAM0]
