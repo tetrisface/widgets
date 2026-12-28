@@ -1030,6 +1030,142 @@ test('a unit that is gone gives no pose, also when its ID belongs to another uni
 end)
 
 --------------------------------------------------------------------------------
+print('trees, rocks and wrecks over time')
+--------------------------------------------------------------------------------
+
+local Features = dofile(ROOT .. 'features.lua')
+
+-- A map with features the test makes and removes, and the picture a rewind would draw.
+local function newForest()
+	local forest = { live = {}, picture = {} }
+	forest.features = Features.new({
+		read = function(id)
+			local found = forest.live[id]
+			if found then
+				return found.def, found.x, found.y, 0, 0
+			end
+		end,
+		put = function(id, def, x, y)
+			assert(not forest.picture[id], 'feature ' .. id .. ' is put into the picture twice')
+			forest.picture[id] = def .. ' at ' .. x .. ' ' .. y
+		end,
+		take = function(id)
+			assert(forest.picture[id], 'feature ' .. id .. ' is taken out of the picture and was not in it')
+			forest.picture[id] = nil
+		end,
+	})
+	function forest:make(frame, id, def, x, y)
+		self.live[id] = { def = def, x = x, y = y or 0 }
+		self.features:created(frame, id)
+	end
+	function forest:remove(frame, id)
+		self.features:destroyed(frame, id)
+		self.live[id] = nil
+	end
+	function forest:rewind()
+		local ids = {}
+		for id in pairs(self.live) do
+			ids[#ids + 1] = id
+		end
+		self.features:start(ids)
+	end
+	return forest
+end
+
+test('a wreck made after the rewound moment is not in the picture, a tree felled since is', function()
+	local forest = newForest()
+	forest.live[1] = { def = 'pine', x = 10, y = 0 } -- stood there before the recording began
+	forest.live[2] = { def = 'pine', x = 20, y = 0 }
+	forest:make(100, 3, 'wreck', 30)
+	forest:remove(200, 1)
+	forest:rewind()
+	eq(forest.picture[1], nil, 'the felled tree, at the live game')
+	eq(forest.picture[3], 'wreck at 30 0', 'the wreck, at the live game')
+
+	forest.features:show(150)
+	eq(forest.picture[1], 'pine at 10 0', 'the tree before it was felled')
+	eq(forest.picture[3], 'wreck at 30 0', 'the wreck after it was made')
+	forest.features:show(99)
+	eq(forest.picture[3], nil, 'the wreck before it was made')
+	eq(forest.picture[2], 'pine at 20 0', 'a tree nothing happened to')
+	forest.features:show(100)
+	eq(forest.picture[3], 'wreck at 30 0', 'the wreck in the frame it was made')
+	forest.features:show(200)
+	eq(forest.picture[1], nil, 'the tree in the frame it was felled')
+end)
+
+test('a feature ID that the game used again shows the feature of the moment', function()
+	local forest = newForest()
+	forest.live[7] = { def = 'pine', x = 10, y = 0 }
+	forest:remove(100, 7)
+	forest:make(150, 7, 'wreck', 500)
+	forest:remove(180, 7)
+	forest:make(180, 7, 'heap', 500)
+	forest:rewind()
+	eq(forest.picture[7], 'heap at 500 0', 'now')
+	forest.features:show(170)
+	eq(forest.picture[7], 'wreck at 500 0', 'the wreck that became the heap')
+	forest.features:show(120)
+	eq(forest.picture[7], nil, 'between the tree and the wreck')
+	forest.features:show(50)
+	eq(forest.picture[7], 'pine at 10 0', 'the tree that had the ID first')
+	forest.features:show(185)
+	eq(forest.picture[7], 'heap at 500 0', 'forward again')
+end)
+
+test('a wreck that fell from the sky is shown where it came to rest', function()
+	local forest = newForest()
+	forest:make(100, 4, 'plane wreck', 60, 300)
+	forest:make(110, 5, 'plane wreck', 80, 300)
+	forest.live[4].y, forest.live[5].y = 0, 0 -- both fell to the ground
+	forest:remove(400, 4)
+	forest:rewind()
+	forest.features:show(50)
+	forest.features:show(250)
+	eq(forest.picture[4], 'plane wreck at 60 0', 'the wreck that is gone now')
+	eq(forest.picture[5], 'plane wreck at 80 0', 'the wreck that still lies there')
+end)
+
+test('what happens in the live game during a rewind waits for the next rewind', function()
+	local forest = newForest()
+	forest.live[1] = { def = 'pine', x = 10, y = 0 }
+	forest:make(100, 2, 'wreck', 20)
+	forest:rewind()
+	forest.features:show(250)
+	forest:remove(310, 1)
+	forest:make(320, 3, 'wreck', 30)
+	forest.features:show(260)
+	eq(forest.picture[1], 'pine at 10 0', 'the tree stood at the rewound moment')
+	eq(forest.picture[3], nil, 'the new wreck is of the future')
+
+	forest.features:stop()
+	forest.picture = {}
+	forest:rewind()
+	eq(forest.picture[1], nil, 'the next rewind starts without the tree')
+	eq(forest.picture[3], 'wreck at 30 0', 'and with the new wreck')
+	forest.features:show(305)
+	eq(forest.picture[1], 'pine at 10 0', 'and can go back to before it fell')
+end)
+
+test('what is older than the history is forgotten, what is newer stays right', function()
+	local forest = newForest()
+	for id = 1, 3000 do
+		forest:make(id, id, 'wreck', id)
+		forest:remove(id + 1, id)
+	end
+	forest:make(5000, 1, 'wreck', 77)
+	forest:remove(5100, 1)
+	local before = forest.features:size()
+	forest.features:trim(4000)
+	eq(forest.features:size() < before / 100, true, 'the old events are gone')
+	forest:rewind()
+	forest.features:show(5050)
+	eq(forest.picture[1], 'wreck at 77 0', 'the wreck of frame 5000')
+	forest.features:show(4000)
+	eq(next(forest.picture), nil, 'nothing lay there at the oldest frame')
+end)
+
+--------------------------------------------------------------------------------
 print('stage on a graphics card')
 --------------------------------------------------------------------------------
 
@@ -1038,8 +1174,11 @@ local PINE, ROCK, OAK = 1, 2, 4 -- features; the card keeps their types as negat
 
 -- A graphics card that refuses what the engine refuses (LuaVAOImpl::DrawCheck, LuaVBOImpl::Upload)
 -- and keeps what a draw of the models would put on the screen.
-local function newCard()
-	local card = { models = {}, kept = {}, shadersOn = 0, quads = {}, quadsAt = {}, copiesAt = {}, copies = 0 }
+--- @param game table|nil { look = true: the game's own shader came along, broken = the name of a
+---   shader that does not compile }
+local function newCard(game)
+	game = game or {}
+	local card = { models = {}, shadersOn = 0, quads = {}, quadsAt = {}, copiesAt = {}, copies = 0, echoes = {} }
 
 	local function delete(object)
 		for name, value in pairs(object) do
@@ -1146,6 +1285,9 @@ local function newCard()
 	-- A shader of the game's helper. One is on at a time, and what is switched on is switched off.
 	local function shader(_, _, name)
 		local made = {}
+		function made.Initialize()
+			return name ~= game.broken
+		end
 		function made.Activate()
 			assert(card.shadersOn == 0, 'a shader is switched on while another is on')
 			card.shadersOn, card.shader = 1, name
@@ -1165,11 +1307,6 @@ local function newCard()
 			card.copies = card.copies + 1
 		end,
 		Texture = function() return true end,
-		Uniform = function(name, value)
-			if name == 'keepFeatures' then
-				card.kept[#card.kept + 1] = value
-			end
-		end,
 		Clear = function(bits)
 			if bits == 'DEPTH_BUFFER_BIT' then
 				card.wipedAt = #card.models -- models drawn before the depth was wiped
@@ -1178,6 +1315,9 @@ local function newCard()
 		LuaShader = setmetatable({ GetEngineUniformBufferDefs = function() return '' end, GetQuaternionDefs = function() return '' end }, { __call = shader }),
 	}, { __index = function() return function() end end })
 	Spring = {
+		Echo = function(line)
+			card.echoes[#card.echoes + 1] = line
+		end,
 		GetViewGeometry = function() return 1280, 720, 0, 0 end,
 		GetIconData = function() end,
 		HaveShadows = function() return true end,
@@ -1206,13 +1346,26 @@ local function newCard()
 	}
 
 	card.stage = Stage.new({
-		weapon = function() end, arc = function() return 0 end, plateTexture = 'plates.dds',
+		weapon = function() end, arc = function() return 0 end, plateTexture = 'plates.dds', featurePlateTexture = 'wreck plates.dds',
 		-- A boat has a plate: 80 by 64 elmos, at a place of its own in the game's plate picture.
 		plate = function(def)
 			if def == BOAT then
 				return { 80, 64, 1, 0.25, 0.5, 0.375, 0.625 }
 			end
 		end,
+		featurePlate = function(def)
+			if def == ROCK then
+				return { 48, 32, 0.66, 0.1, 0.2, 0.3, 0.4 }
+			end
+		end,
+		look = game.look and {
+			fragment = { unit = 'units', feature = 'features', tree = 'trees' },
+			material = function() return { key = 'metal', options = 1179, displacement = 0, 'normal', 'wreck', 'wreck', 'wreck' } end,
+			featureMaterial = function(def)
+				local tree = def == PINE or def == OAK
+				return { key = tree and 'tree' or 'rock', options = 1027, tree = tree or nil, 'normal' }
+			end,
+		} or nil,
 		poses = Poses.new({ active = function() end, pieceCount = function() return 0 end, matrix = function() end }),
 	})
 
@@ -1308,7 +1461,7 @@ test('whatever the view does between two frames, every unit is drawn once, as it
 	card.stage:delete()
 end)
 
-test('the shadow map holds the recorded units and the features of the map, the picture only the units', function()
+test('the shadow map and the picture hold the recorded units and features', function()
 	local card = newCard()
 	card:unit(1)
 	card:unit(2)
@@ -1324,8 +1477,43 @@ test('the shadow map holds the recorded units and the features of the map, the p
 	eq(shadows[510], -ROCK, 'the shadow of the rock')
 	eq(shadows[520], nil, 'a feature without a model')
 	eq(picture[10], TRUCK, 'unit 1 in the picture')
-	eq(picture[500], nil, 'the game draws the trees of the picture itself')
+	eq(picture[500], -PINE, 'the tree in the picture')
+	eq(picture[510], -ROCK, 'the rock in the picture')
 	eq(card.stage:count(), 2, 'units on the stage')
+end)
+
+-- The shader each model of the picture was drawn with, by the place of the model.
+local function looks(card)
+	card:frame()
+	local found = {}
+	for i = 1, #card.models do
+		found[card.models[i].x] = card.models[i].shader
+	end
+	return found
+end
+
+test('units, trees and other features are drawn with the game\'s own shader for each', function()
+	local card = newCard({ look = true })
+	card:unit(1)
+	card.stage:feature(0, PINE, 500, 0, 0, 0, 1)
+	card.stage:feature(7, ROCK, 510, 0, 0, 0, 1)
+	local shader = looks(card)
+	eq(shader[10], 'Game Rewind units as the game', 'a unit')
+	eq(shader[500], 'Game Rewind trees as the game', 'a tree')
+	eq(shader[510], 'Game Rewind features as the game', 'a rock')
+	eq(#card.echoes, 0, 'lines for the player')
+end)
+
+test('a kind the game\'s shader does not compile for gets the plain look, the other kinds keep the game\'s', function()
+	local card = newCard({ look = true, broken = 'Game Rewind trees as the game' })
+	card:unit(1)
+	card.stage:feature(0, PINE, 500, 0, 0, 0, 1)
+	card.stage:feature(7, ROCK, 510, 0, 0, 0, 1)
+	local shader = looks(card)
+	eq(shader[10], 'Game Rewind units as the game', 'a unit')
+	eq(shader[500], 'Game Rewind features', 'a tree')
+	eq(shader[510], 'Game Rewind features as the game', 'a rock')
+	eq(#card.echoes, 1, 'lines for the player')
 end)
 
 test('with nothing recorded the shadows of the live game are wiped all the same', function()
@@ -1391,8 +1579,18 @@ test('the plates of live buildings go out of the ground, the recorded buildings 
 
 	card.stage:livePlateGone(70) -- it died in the live game
 	card.stage:livePlate(72, 990, 0, 0, 0, 80, 64)
+	card.stage:feature(9, ROCK, 700, 0, 0, 0, 1)
+	card.stage:feature(10, PINE, 710, 0, 0, 0, 1)
 	card:frame()
 	eq(card.quadsAt['Game Rewind ground'], '950 990', 'where the plates of the live game are painted over')
+	for i = 1, #card.models do
+		local model = card.models[i]
+		if model.def < 0 then
+			eq(model.plate, model.def == -ROCK and 48 or 0, 'the width of the plate under the feature at x = ' .. model.x)
+		end
+	end
+	card.stage:featureGone(9)
+	card.stage:featureGone(10)
 	card.stage:livePlateGone(72)
 	card:frame()
 	eq(card.quadsAt['Game Rewind ground'], '950', 'the plate that is left')
@@ -1409,10 +1607,17 @@ print('the widget in a scripted game')
 
 -- The widget file with the modules it includes, in a game small enough to script: units and
 -- features are tables, the graphics card is the strict one from above.
---- @param unitShader string the game's shader for the pixels of its models
-local function newEngine(unitShader)
+local function newEngine()
 	local card = newCard()
 	local engine = { card = card, frame = 0, units = {}, features = {}, echoes = {}, actions = {}, selected = {} }
+	local function feature(read)
+		return function(id)
+			local found = engine.features[id]
+			if found then
+				return read(found)
+			end
+		end
+	end
 	local function ids(of)
 		local list = {}
 		for id in pairs(of) do
@@ -1454,9 +1659,10 @@ local function newEngine(unitShader)
 	Spring.GetGaiaTeamID = function() return 1 end
 	Spring.GetTeamLuaAI = function() return '' end
 	Spring.GetAllFeatures = function() return ids(engine.features) end
-	Spring.GetFeatureDefID = function(id) return engine.features[id].def end
-	Spring.GetFeaturePosition = function(id) return engine.features[id].x, 0, 0 end
+	Spring.GetFeatureDefID = feature(function(found) return found.def end)
+	Spring.GetFeaturePosition = feature(function(found) return found.x, 0, 0 end)
 	Spring.GetFeatureHeading = function() return 0 end
+	Spring.GetFeatureTeam = function() return 0 end
 	Game = { maxUnits = 32000, gameSpeed = 30, gravity = 100, mapSizeX = 8192, mapSizeZ = 8192 }
 	WeaponDefs, WG = {}, {}
 	-- The game's interface to the builders' queues: the test plans and cancels buildings through it.
@@ -1498,14 +1704,22 @@ local function newEngine(unitShader)
 		Include = function(path)
 			if path == 'unittextures/decals/unitaoplates_atlas.lua' then
 				return { atlasimage = 'unittextures/decals/unitaoplates_atlas.dds', ['unittextures/decals/boat_aoplane.dds'] = { 0.25, 0.375, 0.5, 0.625, 128, 128 } }
+			elseif path == 'unittextures/decals_features/featureaoplates_atlas.lua' then
+				return { atlasimage = 'unittextures/decals_features/featureaoplates_atlas.dds' }
+			elseif path == 'LuaUI/Include/GroundAOAtlas.lua' then
+				-- The game's lookup of the plates: a rock has one of 48 by 32 elmos.
+				return { Create = function()
+					return { plates = { [ROCK] = { sizeX = 48, sizeZ = 32, alpha = 1, atlasIndex = 0, uv = { 0.1, 0.2, 0.3, 0.4 } } } }
+				end }
 			end
 			assert(path == 'modelmaterials_gl4/known_feature_trees.lua', 'no such file: ' .. path)
 			return { old_oak = 'treeOak' }
 		end,
 		LoadFile = function(path)
 			assert(path == 'modelmaterials_gl4/templates/cus_gl4.frag.glsl', 'no such file: ' .. path)
-			return unitShader
+			return 'void main() {}'
 		end,
+		FileExists = function() return false end,
 	}
 	widgetHandler = {
 		AddAction = function(_, name, action)
@@ -1528,11 +1742,21 @@ local function newEngine(unitShader)
 		end
 	end
 
+	--- The game makes a feature, or removes one.
+	function engine:make(id, def, x)
+		self.features[id] = { def = def, x = x }
+		self.widget:FeatureCreated(id)
+	end
+	function engine:remove(id)
+		self.widget:FeatureDestroyed(id)
+		self.features[id] = nil
+	end
+
 	--- One screen frame, in the order the engine calls a widget.
 	--- @return integer, integer models drawn into the shadow map and into the picture
 	function engine:draw()
 		local called = self.widget
-		card.models, card.wipedAt, card.kept, card.quads = {}, nil, {}, {}
+		card.models, card.wipedAt, card.quads = {}, nil, {}
 		called:Update(1 / 60)
 		called:DrawShadowUnitsLua()
 		local shadows = #card.models
@@ -1553,12 +1777,9 @@ local function newEngine(unitShader)
 	return engine
 end
 
--- The line of the game's shader that marks the pixels of a unit, since October 2026.
-local MARKS_UNITS = 'fragData[GBUFFER_MISCTEX_IDX] = vec4(float(outlineID & 255u) / 255.0, 1.0, float(outlineID >> 8u) / 255.0, alphaBin);'
-
 -- A game of three units and two trees, ten seconds old.
-local function startedGame(unitShader)
-	local engine = newEngine(unitShader or MARKS_UNITS)
+local function startedGame()
+	local engine = newEngine()
 	engine.units = { [11] = { def = TRUCK, x = 100, z = 100 }, [12] = { def = JEEP, x = 100, z = 200 }, [13] = { def = BOAT, x = 100, z = 300 } }
 	engine.features = { [0] = { def = PINE, x = 2000 }, [5] = { def = PINE, x = 2100 } }
 	engine.widget:Initialize()
@@ -1566,7 +1787,7 @@ local function startedGame(unitShader)
 	return engine
 end
 
-test('a rewind puts the recorded units and the trees into the shadow map, the live game is left alone', function()
+test('a rewind draws the recorded units and the trees, with their shadows, the live game is left alone', function()
 	local engine = startedGame()
 	local shadows, picture = engine:draw()
 	eq(shadows + picture, 0, 'models drawn while the game is live')
@@ -1576,32 +1797,55 @@ test('a rewind puts the recorded units and the trees into the shadow map, the li
 	shadows, picture = engine:draw()
 	eq(engine.card.wipedAt, 0, 'the shadows of the live units are wiped')
 	eq(shadows, 5, 'three units and two trees cast a shadow')
-	eq(picture, 3, 'three units in the picture')
-
+	eq(picture, 5, 'three units and two trees in the picture')
 	near(engine.sizes[2100], 0.9 + 0.2 * 0.05, 1e-9, 'tree 5 has the size the game gives it by its ID')
-
-	engine.features[5] = nil
-	engine.widget:FeatureDestroyed(5)
-	engine.features[6], engine.features[250] = { def = ROCK, x = 2200 }, { def = OAK, x = 2300 }
-	engine.widget:FeatureCreated(6)
-	engine.widget:FeatureCreated(250)
-	engine:run(30)
-	shadows = engine:draw()
-	eq(shadows, 6, 'a tree fell, a wreck and a tree came in the live game')
-	eq(engine.sizes[2200], 1, 'a wreck has its own size')
-	near(engine.sizes[2300], 0.9 + 0.2 * 0.5, 1e-9, 'a tree the game knows by its name')
 
 	eq(engine.widget:KeyPress(27, {}, false), true, 'escape is taken')
 	shadows, picture = engine:draw()
 	eq(shadows + picture, 0, 'models drawn after the rewind')
 	eq(engine.card.wipedAt, nil, 'the shadow map is left alone again')
+	engine.widget:Shutdown()
+end)
 
-	engine.features[0] = nil -- while the game is live the widget does not follow the features
-	engine.widget:FeatureDestroyed(0)
-	engine:run(30)
+-- The features of the picture: their types, by where they stand.
+local function featuresDrawn(engine)
+	local shadows = engine:draw()
+	local found = {}
+	for i = shadows + 1, #engine.card.models do
+		local model = engine.card.models[i]
+		if model.def < 0 then
+			found[#found + 1] = model.x .. ':' .. -model.def
+		end
+	end
+	table.sort(found)
+	return table.concat(found, ' ')
+end
+
+test('a rewind shows the trees and wrecks of the rewound moment, not those of the live game', function()
+	local engine = startedGame()
+	engine:remove(5) -- a tree burns at second 10
+	engine:make(6, ROCK, 2200) -- and a wreck comes
+	engine:run(300)
 	engine.actions.game_rewind()
-	shadows = engine:draw()
-	eq(shadows, 5, 'the next rewind has the trees of its own start')
+	eq(featuresDrawn(engine), '2000:' .. PINE .. ' 2200:' .. ROCK, 'at the live game')
+	eq(engine.card.quads['Game Rewind ground'], 2, 'the plates of the live boat and of the live wreck are painted over')
+
+	engine:remove(0) -- the game runs on under the rewind
+	engine:make(250, OAK, 2300)
+	engine:run(30)
+	eq(featuresDrawn(engine), '2000:' .. PINE .. ' 2200:' .. ROCK, 'what happens in the live game does not come into the rewind')
+	near(engine.sizes[2200], 1, 1e-9, 'a wreck has its own size')
+
+	engine.actions.game_rewind_back()
+	engine.actions.game_rewind_back()
+	engine.actions.game_rewind_back() -- 15 seconds: to before the fire
+	eq(featuresDrawn(engine), '2000:' .. PINE .. ' 2100:' .. PINE, 'before the tree burned and the wreck came')
+	eq(engine.card.quads['Game Rewind ground'], 2, 'the plate of the live wreck is still painted over')
+
+	engine.widget:KeyPress(27, {}, false)
+	engine.actions.game_rewind()
+	eq(featuresDrawn(engine), '2200:' .. ROCK .. ' 2300:' .. OAK, 'the next rewind starts from the features of its own start')
+	near(engine.sizes[2300], 0.9 + 0.2 * 0.5, 1e-9, 'a tree the game knows by its name')
 	engine.widget:Shutdown()
 end)
 
@@ -1680,36 +1924,27 @@ test('an error while the rewind is drawn ends the rewind, the widget records on'
 	engine.actions.game_rewind()
 	shadows, picture = engine:draw()
 	eq(shadows, 5, 'shadows of the next rewind')
-	eq(picture, 3, 'units of the next rewind')
+	eq(picture, 5, 'units and trees of the next rewind')
 end)
 
-test('an error at a feature of the live game ends the rewind, the widget records on', function()
+test('an error at a feature of the rewound moment ends the rewind, the widget records on', function()
 	local engine = startedGame()
+	engine:make(6, ROCK, 2200)
+	engine:run(150)
+	engine:remove(6)
+	engine:run(150)
 	engine.actions.game_rewind()
 	engine:draw()
 	local makeArray = gl.GetVAO
 	gl.GetVAO = function()
 		error('the card says no')
 	end
-	engine.features[6] = { def = ROCK, x = 2200 } -- the first rock: it needs a buffer of its own
-	engine.widget:FeatureCreated(6)
+	engine.actions.game_rewind_back() -- to when the rock lay there: the first rock needs a buffer of its own
+	engine:draw()
 	gl.GetVAO = makeArray
 	eq(#engine.echoes, 1, 'lines for the player')
 	local shadows, picture = engine:draw()
 	eq(shadows + picture, 0, 'models drawn after the error')
-end)
-
-test('the trees of the game stay in the picture only when the game marks the pixels of its units', function()
-	local engine = startedGame()
-	engine.actions.game_rewind()
-	engine:draw()
-	eq(engine.card.kept[1], 1, 'the wipe of the live units leaves the trees')
-	eq(engine.card.kept[2], 0, 'the wipe of the live effects takes all')
-
-	engine = startedGame('fragData[GBUFFER_MISCTEX_IDX] = vec4(0.0);') -- an older game
-	engine.actions.game_rewind()
-	engine:draw()
-	eq(engine.card.kept[1], 0, 'a tree cannot be told from a live unit: the wipe takes both')
 end)
 
 print(failures == 0 and 'All Game Rewind tests passed.' or (failures .. ' test(s) failed.'))

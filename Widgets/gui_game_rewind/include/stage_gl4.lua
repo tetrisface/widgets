@@ -6,14 +6,15 @@
 -- and later puts the copy back:
 --
 --   shadows of live units, drawShadows      (DrawShadowUnitsLua): the shadow map is wiped; the
---   trees, rocks, wrecks                    recorded units and the features of the map go into it
+--   trees, rocks, wrecks                    recorded units and features go into it
 --   ground                 beforeDecals     (DrawPreDecals): selection marks under units stay away;
 --                                           the bare ground is kept for the plates
 --   decals, sky, lava,     copyWorld        (DrawWorldPreUnit): the dark plates the game draws under
---   ground plates                           live buildings are painted over with the bare ground
---   live units, trees,     restoreWorld     (DrawOpaqueUnitsLua): the units are gone again, the
---   rocks, wrecks          drawUnits        game's own trees, rocks and wrecks stay; the recorded
---                                           units are drawn, on ground plates of their own
+--   ground plates                           live buildings and wrecks are painted over with the
+--                                           bare ground
+--   live units, trees,     restoreWorld     (DrawOpaqueUnitsLua): all of them are gone again; the
+--   rocks, wrecks          drawUnits        recorded units, trees, rocks and wrecks are drawn, on
+--                                           ground plates of their own
 --   water
 --                          copyScene        (DrawWorldPreParticles)
 --   live shots, unit icons, health bars, names
@@ -82,13 +83,14 @@ local PATCH_LAYOUT = {
 	{ id = 2, name = 'size', size = 4 },
 }
 
--- What a batch can hold, and the engine's calls for it. The features are on the stage for their
--- shadows only. A plan is a building in a builder's queue: the view tells it like a unit that stands
--- still, under an ID from PLAN_BASE on, which no unit has.
+-- What a batch can hold, and the engine's calls for it. A plan is a building in a builder's queue:
+-- the view tells it like a unit that stands still, under an ID from PLAN_BASE on, which no unit has.
+-- A tree is a feature the game draws with a shader of its own: it moves in the wind and has holes.
 local PLAN_BASE = 32768
 local UNIT = { name = 'unit', submit = 'AddUnitDefsToSubmission', fill = 'InstanceDataFromUnitDefIDs', textures = 'UnitShapeTextures' }
 local PLAN = { name = 'plan', submit = 'AddUnitDefsToSubmission', fill = 'InstanceDataFromUnitDefIDs', textures = 'UnitShapeTextures' }
-local FEATURE = { name = 'feature', submit = 'AddFeatureDefsToSubmission', fill = 'InstanceDataFromFeatureDefIDs', textures = 'FeatureShapeTextures' }
+local FEATURE = { name = 'feature', feature = true, submit = 'AddFeatureDefsToSubmission', fill = 'InstanceDataFromFeatureDefIDs', textures = 'FeatureShapeTextures' }
+local TREE = { name = 'tree', feature = true, submit = 'AddFeatureDefsToSubmission', fill = 'InstanceDataFromFeatureDefIDs', textures = 'FeatureShapeTextures' }
 
 local RESTORE_VS = [[
 #version 150 compatibility
@@ -103,13 +105,8 @@ local RESTORE_FS = [[
 #version 150 compatibility
 uniform sampler2D colorTex;
 uniform sampler2D depthTex;
-uniform sampler2D modelTex; // per pixel of a model: alpha 1 when the game's unit shader drew it, green 1 for a unit
-uniform float keepFeatures;
 in vec2 uv;
 void main() {
-	// A tree, a rock or a wreck: the game's own picture of it stays.
-	vec4 model = texture(modelTex, uv);
-	if (keepFeatures > 0.5 && model.a > 0.5 && model.g < 0.5) discard;
 	gl_FragColor = vec4(texture(colorTex, uv).rgb, 1.0);
 	gl_FragDepth = texture(depthTex, uv).r;
 }
@@ -191,11 +188,15 @@ layout (location = 7) in vec4 poseB;
 layout (location = 8) in vec4 frames; // frame of pose A, frame of pose B, size of the icon (0: none), radius of the unit; of a feature: 0, 0, 0, its size
 layout (location = 9) in vec4 params; // team + 256 * pose, health, build progress, height of the unit
 layout (location = 11) in uvec4 instData;
-layout (location = 13) in vec4 plate; // w: a tenth of the unit's ID
+layout (location = 13) in vec4 plate; // w: a tenth of the ID of the unit or the feature
 
 uniform float playhead;
+uniform float wind; // 1: the model moves in the wind, as a tree
 #ifdef FEATURE
-	uniform float fadeDistance; // from the camera: where the game starts to fade a feature out
+	uniform vec2 fade; // from the camera: where the game starts to make a feature smaller, and where it is gone
+#endif
+#ifdef GAME_LOOK
+	uniform int bitOptions; // of the game's shader: bit 3 shade per vertex, bit 4 lights that flash
 #endif
 
 //__ENGINEUNIFORMBUFFERDEFS__
@@ -214,6 +215,32 @@ layout(std430, binding = 7) readonly buffer PoseBuffer {
 	vec4 poseRows[];
 };
 
+// The wind in a tree, as the game moves it (DoWindVertexMove in modelmaterials_gl4/templates/cus_gl4.vert.glsl).
+vec3 hash31(float p) {
+	vec3 p3 = fract(vec3(p) * vec3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 19.19);
+	return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+vec2 gust(float period) {
+	return sin(vec2(0.0, 1.56) + period * 5.0) * 10.0;
+}
+
+void sway(inout vec3 p, float id) {
+	float simFrame = timeInfo.x + timeInfo.w;
+	float slow = simFrame * 0.001333;
+	vec2 blows = mix(gust(floor(slow)), gust(floor(slow) + 1.0), smoothstep(0.0, 1.0, fract(slow)));
+	vec3 own = clamp(fract(16.0 * hash31(id)), 0.4, 1.0);
+	float simTime = 0.02 * simFrame;
+	vec4 waves = vec4(simTime * own.x + p.x, simTime * own.z / 3.0 + own.x, simTime + p.z, 0.0);
+	vec4 tri = abs(fract(waves + 0.5) * 2.0 - 1.0);
+	waves = tri * tri * (3.0 - 2.0 * tri);
+	float limit = clamp((p.x * p.z * p.y) / 3000.0, 0.0, 0.2);
+	float bend = waves.y * clamp(p.y / 30.0, 0.05, 0.2);
+	p += waves.z * limit * clamp(abs(blows.x) + abs(blows.y), 1.2, 1.7);
+	p.xz += waves.x * limit + bend * blows;
+}
+
 #ifdef GAME_LOOK
 	// What the game's own fragment shader for units reads (modelmaterials_gl4/templates/cus_gl4.frag.glsl).
 	out Data {
@@ -221,7 +248,7 @@ layout(std430, binding = 7) readonly buffer PoseBuffer {
 		vec4 worldVertexPos; // w: time of a cloak, 0 for none
 		vec3 worldTangent_VS;
 		vec3 worldNormal_VS;
-		vec4 uvCoords; // z: unit ID, w: marks of a jammed or self-destructing unit
+		vec4 uvCoords; // z: ID of the unit or the feature, w: marks of a jammed or self-destructing unit
 		flat vec4 teamCol; // a: how much it is selected
 		vec4 shadowVertexPos; // w: build progress, -1 when built
 		vec4 aoterm_fogFactor_selfIllumMod_healthFraction;
@@ -235,31 +262,6 @@ layout(std430, binding = 7) readonly buffer PoseBuffer {
 #endif
 
 void main() {
-	uint baseIndex = instData.x;
-	#if USEQUATERNIONS == 0
-		mat4 pieceMatrix = mat[baseIndex + pieceIndex];
-		vec3 local = (pieceMatrix * vec4(pos, 1.0)).xyz;
-		vec3 localNormal = mat3(pieceMatrix) * normal;
-		vec3 localTangent = mat3(pieceMatrix) * T;
-	#else
-		Transform pieceTransform = GetStaticPieceModelTransform(baseIndex, pieceIndex);
-		vec3 local = ApplyTransform(pieceTransform, vec4(pos, 1.0)).xyz;
-		vec3 localNormal = ApplyTransform(pieceTransform, vec4(normal, 0.0)).xyz;
-		vec3 localTangent = ApplyTransform(pieceTransform, vec4(T, 0.0)).xyz;
-	#endif
-	int teamAndPose = int(params.x + 0.5);
-	int pose = teamAndPose / 256; // the number of its first piece, 0: the pose of the model file
-	if (pose > 0) {
-		int row = (pose - 1 + int(pieceIndex)) * 3;
-		mat3x4 rows = mat3x4(poseRows[row], poseRows[row + 1], poseRows[row + 2]);
-		local = vec4(pos, 1.0) * rows;
-		localNormal = vec4(normal, 0.0) * rows;
-		localTangent = vec4(T, 0.0) * rows;
-	}
-	#ifdef FEATURE
-		local *= frames.w;
-	#endif
-
 	float t = clamp((playhead - frames.x) / max(frames.y - frames.x, 0.0001), 0.0, 1.0);
 	vec3 place = mix(poseA.xyz, poseB.xyz, t);
 	float turn = mod(poseB.w - poseA.w + 3.14159265, 6.2831853) - 3.14159265;
@@ -269,30 +271,65 @@ void main() {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		return;
 	}
+	float id = floor(plate.w * 10.0 + 0.5);
+	vec3 piecePos = pos;
 	#ifdef FEATURE
-		// A feature that fades casts no shadow in the game (CFeatureDrawerData::UpdateObjectDrawFlags,
-		// and the unit shader gadget takes fading features out of its shadow pass).
-		if (distance(cameraViewInv[3].xyz, place) >= fadeDistance) {
+		// A far feature gets smaller until it is gone (the feature fade of the game's shader). One that
+		// is smaller casts no shadow in the game (CFeatureDrawerData::UpdateObjectDrawFlags, and the
+		// unit shader gadget takes fading features out of its shadow pass).
+		float away = distance(cameraViewInv[3].xyz, place);
+		#ifdef SHADOW
+			float left = away < fade.x ? 1.0 : 0.0;
+		#else
+			float left = away > fade.y ? 0.0 : clamp(1.0 - (away * away - fade.x * fade.x) / max(fade.y * fade.y - fade.x * fade.x, 1.0), 0.0, 1.0);
+		#endif
+		if (left <= 0.0) {
 			gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 			return;
 		}
+		piecePos *= frames.w * left;
 	#endif
+	if (wind > 0.5) {
+		sway(piecePos, id);
+	}
+
+	uint baseIndex = instData.x;
+	#if USEQUATERNIONS == 0
+		mat4 pieceMatrix = mat[baseIndex + pieceIndex];
+		vec3 local = (pieceMatrix * vec4(piecePos, 1.0)).xyz;
+		vec3 localNormal = mat3(pieceMatrix) * normal;
+		vec3 localTangent = mat3(pieceMatrix) * T;
+	#else
+		Transform pieceTransform = GetStaticPieceModelTransform(baseIndex, pieceIndex);
+		vec3 local = ApplyTransform(pieceTransform, vec4(piecePos, 1.0)).xyz;
+		vec3 localNormal = ApplyTransform(pieceTransform, vec4(normal, 0.0)).xyz;
+		vec3 localTangent = ApplyTransform(pieceTransform, vec4(T, 0.0)).xyz;
+	#endif
+	int teamAndPose = int(params.x + 0.5);
+	int pose = teamAndPose / 256; // the number of its first piece, 0: the pose of the model file
+	if (pose > 0) {
+		int row = (pose - 1 + int(pieceIndex)) * 3;
+		mat3x4 rows = mat3x4(poseRows[row], poseRows[row + 1], poseRows[row + 2]);
+		local = vec4(piecePos, 1.0) * rows;
+		localNormal = vec4(normal, 0.0) * rows;
+		localTangent = vec4(T, 0.0) * rows;
+	}
 
 	vec4 world = vec4(facing * local + place, 1.0);
 	#if defined(GAME_LOOK)
 		// As the game's vertex shader for units fills it (cus_gl4.vert.glsl), for a unit that is not
 		// cloaked, jammed or selected.
-		pieceVertexPosOrig = vec4(pos, local.y / max(params.w, 1.0));
+		pieceVertexPosOrig = vec4(piecePos, local.y / max(params.w, 1.0));
 		worldVertexPos = vec4(world.xyz, 0.0);
 		worldTangent_VS = facing * localTangent;
 		worldNormal_VS = facing * localNormal;
-		uvCoords = vec4(uv.xy, 0.0, 0.0);
+		uvCoords = vec4(uv.xy, id, 0.0);
 		teamCol = vec4(teamColor[teamAndPose % 256].rgb, 0.0);
 		shadowVertexPos = vec4((shadowView * world).xyz + vec3(0.5, 0.5, 0.0), params.z > 0.995 ? -1.0 : params.z);
 		aoterm_fogFactor_selfIllumMod_healthFraction = vec4(
-			clamp(fract(uv.x * 16384.0), 0.1, 1.0),
+			(bitOptions & 8) != 0 ? clamp(fract(uv.x * 16384.0), 0.1, 1.0) : 1.0,
 			clamp((fogParams.y - length((cameraView * world).xyz)) * fogParams.w, 0.0, 1.0),
-			max(-0.2, sin(timeInfo.z * 2.0 + plate.w)) + 0.2,
+			(bitOptions & 16) != 0 ? max(-0.2, sin(timeInfo.z * 2.0 + plate.w)) + 0.2 : 1.0,
 			params.y);
 		gl_Position = cameraViewProj * world;
 	#elif defined(SHADOW)
@@ -330,6 +367,7 @@ local UNIT_FS = [[
 #extension GL_ARB_uniform_buffer_object : require
 #extension GL_ARB_shading_language_420pack: require
 #line 20000
+//__DEFINES__
 
 uniform sampler2D tex1;
 uniform sampler2D tex2;
@@ -350,7 +388,11 @@ void main() {
 	vec4 colour = texture(tex1, vUv);
 	vec4 extra = texture(tex2, vUv);
 	if (extra.a < 0.5) discard;
-	vec3 base = mix(colour.rgb, vTeam, colour.a);
+	#ifdef FEATURE
+		vec3 base = colour.rgb;
+	#else
+		vec3 base = mix(colour.rgb, vTeam, colour.a);
+	#endif
 	float light = max(dot(normalize(vNormal), sunDir.xyz), 0.0);
 	if (shadowed > 0.5) {
 		// As the game's unit shader reads a shadow (GetShadowPCFRandom in cus_gl4.frag.glsl).
@@ -513,6 +555,7 @@ layout (location = 12) in vec4 plateRect; // in the plate texture: u and v at th
 layout (location = 13) in vec4 plate; // width, length in elmos (0: no plate), alpha, phase of the glow
 
 uniform float playhead;
+uniform vec2 fade; // of features, from the camera: where they get smaller and where they are gone; 0 0 for units
 
 //__ENGINEUNIFORMBUFFERDEFS__
 //__ICONRULE__
@@ -523,13 +566,16 @@ out vec2 vLook; // alpha, glow
 void main() {
 	float t = clamp((playhead - frames.x) / max(frames.y - frames.x, 0.0001), 0.0, 1.0);
 	vec3 place = mix(poseA.xyz, poseB.xyz, t);
+	// The plate of a feature gets smaller with it (gui_ground_ao_plates_features_gl4.lua).
+	float away = distance(cameraViewInv[3].xyz, place);
+	float left = fade.y <= 0.0 ? 1.0 : (away > fade.y ? 0.0 : clamp(1.0 - (away * away - fade.x * fade.x) / max(fade.y * fade.y - fade.x * fade.x, 1.0), 0.0, 1.0));
 	// The game draws the plate of a unit it draws as a model.
-	if (plate.x <= 0.0 || isOnlyIcon(cameraViewProj * vec4(place, 1.0), frames.z, frames.w, params.z)) {
+	if (plate.x <= 0.0 || left <= 0.0 || isOnlyIcon(cameraViewProj * vec4(place, 1.0), frames.z, frames.w, params.z)) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		return;
 	}
 	float turn = mod(poseB.w - poseA.w + 3.14159265, 6.2831853) - 3.14159265;
-	vec3 spread = rotation3dY(poseA.w + turn * t) * vec3(corner.x * plate.x * 0.5, 0.0, corner.y * plate.y * 0.5);
+	vec3 spread = rotation3dY(poseA.w + turn * t) * vec3(corner.x * plate.x * 0.5, 0.0, corner.y * plate.y * 0.5) * left;
 	gl_Position = cameraViewProj * vec4(place + spread, 1.0);
 	// The game pulls a plate toward the camera, so the ground under it does not hide it (ZPULL).
 	gl_Position.z -= 512.0 / gl_Position.w;
@@ -541,12 +587,14 @@ void main() {
 local PLATE_FS = [[
 #version 420
 uniform sampler2D plates;
+uniform vec2 fade;
 in vec2 vUv;
 in vec2 vLook;
 out vec4 fragColor;
 void main() {
 	vec4 colour = texture(plates, vUv);
-	fragColor = vec4(colour.rgb * (1.0 + vLook.y), colour.a * vLook.x);
+	// A plate under a building glows with the building's lights, one under a feature does not.
+	fragColor = fade.y > 0.0 ? vec4(colour.rgb, pow(colour.a, 0.85) * vLook.x) : vec4(colour.rgb * (1.0 + vLook.y), colour.a * vLook.x);
 }
 ]]
 
@@ -997,13 +1045,15 @@ function Stage.iconSize(icon, radius)
 end
 
 local NO_RECT = { x0 = 0, y0 = 0, x1 = 0, y1 = 0 }
+local NO_FADE = { 0, 0 }
+local MODEL_KINDS = { UNIT, FEATURE, TREE }
 
 -- What the stage needs of a unit def; false for a def without a model.
 local function defInfo(self, defID)
 	local info = self.defInfo[defID]
 	if info == nil then
 		local def = UnitDefs[defID]
-		local material = self.gameShader and def and def.model and self.look.material(defID) or nil
+		local material = self.gameLook[UNIT] and def and def.model and self.look.material(defID) or nil
 		local batch = batchFor(self, UNIT, def, defID, material and material.key)
 		if batch then
 			batch.material = batch.material or material
@@ -1043,19 +1093,24 @@ local function compile(name, vertex, fragment, uniformInt, uniformFloat, variant
 end
 
 --- @param options table { weapon(weaponDefID) -> Ballistics profile, arc(profile, frames, distance) -> elmos,
----   poses = Poses object, unitPixelsMarked = whether the game marks the pixels of its units,
+---   poses = Poses object,
 ---   plate(unitDefID) -> { width, length, alpha, u, v, u, v } of the def's ground plate or nil: the
 ---   size in elmos and its place in `plateTexture` at the corners -1 -1 and 1 1 of the plate,
----   look = { fragment = the game's own fragment shader for units, lookup = texture, noise = texture,
+---   featurePlate(featureDefID) and featurePlateTexture: the same for trees, rocks and wrecks,
+---   look = { fragment = { unit, feature, tree = the game's own fragment shader, with its settings
+---   for that kind }, lookup = texture, noise = texture,
 ---   material(unitDefID) -> { key = a name for defs with this look, options = the shader's option
 ---   bits, displacement = number, and the textures for the units 2 to 5: the normal map and the
----   colours, the surface and the normal map of the wreck } } or nil for the stage's plain shading }
+---   colours, the surface and the normal map of the wreck },
+---   featureMaterial(featureDefID) -> the same for a feature, with tree = true for a tree }
+---   or nil for the stage's plain shading }
 --- @return table the stage; raises an error when the graphics card or the engine lacks what it needs
 function Stage.new(options)
 	local self = setmetatable({
-		weapon = options.weapon, arc = options.arc, poses = options.poses, unitPixelsMarked = options.unitPixelsMarked,
+		weapon = options.weapon, arc = options.arc, poses = options.poses,
 		plate = options.plate, plateTexture = options.plateTexture, look = options.look,
-		batches = {}, batchList = {}, defInfo = {}, featureBatch = {}, planBatch = {},
+		featurePlate = options.featurePlate, featurePlateTexture = options.featurePlateTexture,
+		batches = {}, batchList = {}, defInfo = {}, featureInfo = {}, planBatch = {},
 		where = {}, slot = {}, -- per unit ID, and per feature ID as -1 - ID: its batch and its place in it
 		slice = {}, sliceLength = 0,
 		iconRule = { 0, 0, 0, 0 },
@@ -1075,36 +1130,56 @@ function Stage.new(options)
 	self.ribbon = corners(strip)
 	self.ribbonVertices = #strip / 2
 
-	self.unitShader = compile('Game Rewind units', UNIT_VS, UNIT_FS, { tex1 = 0, tex2 = 1, shadowTex = 2 }, { playhead = 0, shadowed = 0, iconRule = { 0, 0, 0, 0 } })
-	self.shadowShader = compile('Game Rewind shadows', UNIT_VS, SHADOW_FS, { tex2 = 0 }, { playhead = 0, iconRule = { 0, 0, 0, 0 } }, '#define SHADOW 1\n')
-	-- The game's own fragment shader for the units, when it came along and fits the stage's vertex
-	-- shader: the units then have the light, the surface, the damage and the build look of the live
-	-- game.
-	if self.look then
-		local made, shader = pcall(compile, 'Game Rewind units as the game', UNIT_VS, self.look.fragment, {
-			texture1 = 0, texture2 = 1, normalTex = 2, texture1w = 3, texture2w = 4, normalTexw = 5,
-			shadowTex = 6, reflectTex = 7, brdfLUT = 9, noisetex3dcube = 10, bitOptions = 1179,
-		}, { playhead = 0, iconRule = { 0, 0, 0, 0 }, brightnessFactor = 1.5, baseVertexDisplacement = 0 }, '#define GAME_LOOK 1\n')
+	-- The shader per kind of model: the stage's plain one first.
+	local rule = { 0, 0, 0, 0 }
+	self.shaders = {
+		[UNIT] = compile('Game Rewind units', UNIT_VS, UNIT_FS, { tex1 = 0, tex2 = 1, shadowTex = 2 }, { playhead = 0, shadowed = 0, wind = 0, iconRule = rule }),
+		[FEATURE] = compile('Game Rewind features', UNIT_VS, UNIT_FS, { tex1 = 0, tex2 = 1, shadowTex = 2 }, { playhead = 0, shadowed = 0, wind = 0, fade = { 0, 0 }, iconRule = rule }, '#define FEATURE 1\n'),
+	}
+	self.shaders[TREE] = self.shaders[FEATURE]
+	-- The game's own fragment shader, when it came along and fits the stage's vertex shader: the
+	-- models then have the light, the surface, the damage and the build look of the live game.
+	self.gameLook = {}
+	local samplers = { texture1 = 0, texture2 = 1, normalTex = 2, shadowTex = 6, reflectTex = 7, brdfLUT = 9, bitOptions = 1027 }
+	local function as(extra)
+		local all = {}
+		for name, value in pairs(samplers) do
+			all[name] = value
+		end
+		for name, value in pairs(extra) do
+			all[name] = value
+		end
+		return all
+	end
+	local settings = {
+		[UNIT] = { 'unit', '#define GAME_LOOK 1\n', as({ texture1w = 3, texture2w = 4, normalTexw = 5, noisetex3dcube = 10 }), { playhead = 0, wind = 0, iconRule = rule, brightnessFactor = 1.5, baseVertexDisplacement = 0 } },
+		[FEATURE] = { 'feature', '#define GAME_LOOK 1\n#define FEATURE 1\n', as({ losMapTex = 8 }), { playhead = 0, wind = 0, fade = { 0, 0 }, iconRule = rule, brightnessFactor = 1.3 } },
+		[TREE] = { 'tree', '#define GAME_LOOK 1\n#define FEATURE 1\n', as({ losMapTex = 8 }), { playhead = 0, wind = 0, fade = { 0, 0 }, iconRule = rule, brightnessFactor = 1.3 } },
+	}
+	for kind, setting in pairs(self.look and settings or {}) do
+		local name = setting[1]
+		local made, shader = pcall(compile, 'Game Rewind ' .. name .. 's as the game', UNIT_VS, self.look.fragment[name], setting[3], setting[4], setting[2])
 		if made then
-			self.gameShader = shader
+			self.shaders[kind], self.gameLook[kind] = shader, true
 		else
-			Spring.Echo('Game Rewind: units get the plain look: ' .. tostring(shader))
+			Spring.Echo('Game Rewind: the plain look for every ' .. name .. ': ' .. tostring(shader))
 		end
 	end
-	self.planShader = compile('Game Rewind plans', UNIT_VS, PLAN_FS, { tex1 = 0, tex2 = 1 }, { playhead = 0, iconRule = { 0, 0, 0, 0 } })
-	self.featureShader = compile('Game Rewind feature shadows', UNIT_VS, SHADOW_FS, { tex2 = 0 }, { playhead = 0, fadeDistance = 4500, iconRule = { 0, 0, 0, 0 } }, '#define SHADOW 1\n#define FEATURE 1\n')
+	self.shadowShader = compile('Game Rewind shadows', UNIT_VS, SHADOW_FS, { tex2 = 0 }, { playhead = 0, wind = 0, iconRule = rule }, '#define SHADOW 1\n')
+	self.featureShader = compile('Game Rewind feature shadows', UNIT_VS, SHADOW_FS, { tex2 = 0 }, { playhead = 0, wind = 0, fade = { 0, 0 }, iconRule = rule }, '#define SHADOW 1\n#define FEATURE 1\n')
+	self.planShader = compile('Game Rewind plans', UNIT_VS, PLAN_FS, { tex1 = 0, tex2 = 1 }, { playhead = 0, iconRule = rule })
 	self.barShader = compile('Game Rewind bars', BAR_VS, BAR_FS, nil, { playhead = 0, iconRule = { 0, 0, 0, 0 } })
 	self.iconShader = compile('Game Rewind icons', ICON_VS, ICON_FS, { icons = 0 }, { playhead = 0, iconRule = { 0, 0, 0, 0 } })
 	self.ribbonShader = compile('Game Rewind lines', RIBBON_VS, RIBBON_FS, nil, { playhead = 0, fade = SHOT_FADE })
 	self.flashShader = compile('Game Rewind flashes', FLASH_VS, FLASH_FS, nil, { playhead = 0, flash = FLASH_FRAMES })
-	self.plateShader = compile('Game Rewind plates', PLATE_VS, PLATE_FS, { plates = 0 }, { playhead = 0, iconRule = { 0, 0, 0, 0 } })
+	self.plateShader = compile('Game Rewind plates', PLATE_VS, PLATE_FS, { plates = 0 }, { playhead = 0, fade = { 0, 0 }, iconRule = { 0, 0, 0, 0 } })
 	self.patchShader = compile('Game Rewind ground', PATCH_VS, PATCH_FS, { ground = 0 }, { view = { 0, 0, 1, 1 } })
 	self.shotLines, self.orderLines = newLines(self), newLines(self)
 	-- The ground plates of the live game: per unit ID its place in `data`.
 	self.patches = { capacity = 256, count = 0, data = {}, ids = {}, slot = {}, stale = false }
 	attachPatches(self, self.patches)
 	makePoseBuffer(self, 4096)
-	self.restoreShader = gl.CreateShader({ vertex = RESTORE_VS, fragment = RESTORE_FS, uniformInt = { colorTex = 0, depthTex = 1, modelTex = 2 } })
+	self.restoreShader = gl.CreateShader({ vertex = RESTORE_VS, fragment = RESTORE_FS, uniformInt = { colorTex = 0, depthTex = 1 } })
 	if not self.restoreShader then
 		error('Game Rewind restore: ' .. tostring(gl.GetShaderLog()))
 	end
@@ -1217,27 +1292,55 @@ function Stage.new(options)
 	return self
 end
 
---- A tree, a rock or a wreck of the map. It casts its shadow; the game draws its picture.
+-- What the stage needs of a feature def; false for a def without a model.
+local function featureInfo(self, defID)
+	local info = self.featureInfo[defID]
+	if info == nil then
+		local def = FeatureDefs[defID]
+		local material = self.look and def and def.model and self.look.featureMaterial(defID) or nil
+		local kind = material and material.tree and TREE or FEATURE
+		local batch = batchFor(self, kind, def, defID, material and material.key)
+		if batch then
+			batch.material = batch.material or (self.gameLook[kind] and material or nil)
+			batch.sways = kind == TREE
+			info = { batch = batch, height = def.height or 20, plate = self.featurePlate and self.featurePlate(defID) or nil }
+		else
+			info = false
+		end
+		self.featureInfo[defID] = info
+	end
+	return info
+end
+
+--- A tree, a rock or a wreck, as it was at the rewound moment.
 --- @param heading number in radians
 --- @param size number 1 for the size of the model file
-function Stage:feature(id, def, x, y, z, heading, size)
-	local batch = self.featureBatch[def]
-	if batch == nil then
-		batch = batchFor(self, FEATURE, FeatureDefs[def], def) or false
-		self.featureBatch[def] = batch
-	end
-	id = -1 - id
-	if not batch or self.where[id] then
+function Stage:feature(id, def, x, y, z, heading, size, team)
+	local info = featureInfo(self, def)
+	local key = -1 - id
+	if not info or self.where[key] then
 		return
 	end
-	local slot = add(self, batch, id, def)
+	local batch = info.batch
+	local slot = add(self, batch, key, def)
 	local data, at = batch.data, (slot - 1) * STEP
 	data[at + 1], data[at + 2], data[at + 3], data[at + 4] = x, y, z, heading
 	data[at + 5], data[at + 6], data[at + 7], data[at + 8] = x, y, z, heading
-	for i = 9, STEP do
+	data[at + 9], data[at + 10], data[at + 11], data[at + 12] = 0, 0, 0, size
+	data[at + 13], data[at + 14], data[at + 15], data[at + 16] = team or 0, 1, 1, info.height -- whole and built
+	for i = 17, 24 do
 		data[at + i] = 0
 	end
-	data[at + 12], data[at + 14], data[at + 15] = size, 1, 1 -- whole and built
+	local plate = info.plate
+	if plate then
+		data[at + 25], data[at + 26], data[at + 27], data[at + 28] = plate[4], plate[5], plate[6], plate[7]
+		data[at + 29], data[at + 30], data[at + 31] = plate[1], plate[2], plate[3]
+	else
+		data[at + 25], data[at + 26], data[at + 27], data[at + 28] = 0, 0, 0, 0
+		data[at + 29], data[at + 30], data[at + 31] = 0, 0, 0
+	end
+	-- The size and the wind of a tree go by its ID, as in the game.
+	data[at + 32] = id * 0.1
 	mark(batch, slot)
 end
 
@@ -1248,16 +1351,18 @@ end
 --- The end of a rewind: the features go, and the memory they took.
 function Stage:clearFeatures()
 	wipe(self, FEATURE)
+	wipe(self, TREE)
 	for i = 1, #self.batchList do
 		local batch = self.batchList[i]
-		if batch.kind == FEATURE then
+		if batch.kind.feature then
 			batch.data = {}
 		end
 	end
 end
 
---- A building of the live game with a ground plate. The game's drawing of that plate is taken out of
---- the picture; the recorded building, when there is one, gets a plate of the stage.
+--- A building or a wreck of the live game with a ground plate. The game's drawing of that plate is
+--- taken out of the picture; what is recorded there gets a plate of the stage.
+--- @param id any a name for the plate
 --- @param heading number in radians
 function Stage:livePlate(id, x, y, z, heading, width, length)
 	local patches = self.patches
@@ -1335,10 +1440,7 @@ local function copy(self, colour, depth)
 	gl.CopyToTexture(depth, 0, 0, self.viewLeft, self.viewBottom, self.viewX, self.viewY)
 end
 
--- @param keepFeatures boolean leaves the pixels the game drew of a tree, a rock or a wreck. The game
--- marks what it drew per pixel in the deferred pass (modelmaterials_gl4/templates/cus_gl4.frag.glsl):
--- alpha 1 for a pixel of its own unit shader, green 1 when that pixel is of a unit.
-local function restore(self, colour, depth, keepFeatures)
+local function restore(self, colour, depth)
 	gl.DepthTest(GL.ALWAYS)
 	gl.DepthMask(true)
 	gl.Blending(false)
@@ -1346,12 +1448,9 @@ local function restore(self, colour, depth, keepFeatures)
 	gl.UseShader(self.restoreShader)
 	gl.Texture(0, colour)
 	gl.Texture(1, depth)
-	keepFeatures = keepFeatures and Spring.GetConfigInt('AllowDeferredModelRendering', 0) ~= 0 and gl.Texture(2, '$model_gbuffer_misctex')
-	gl.Uniform('keepFeatures', keepFeatures and 1 or 0)
 	gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
 	gl.Texture(0, false)
 	gl.Texture(1, false)
-	gl.Texture(2, false)
 	gl.UseShader(0)
 	gl.DepthTest(GL.LEQUAL)
 end
@@ -1419,11 +1518,12 @@ function Stage:copyWorld()
 	rule[4] = Stage.iconPixels(Spring.GetConfigFloat('UnitIconScaleUI', 1), self.viewX, self.viewY)
 end
 
---- In DrawOpaqueUnitsLua of the main pass: takes the live units out again.
+--- In DrawOpaqueUnitsLua of the main pass: takes the live units out again, and the trees, rocks and
+--- wrecks the game drew with them.
 function Stage:restoreWorld()
 	if self.worldCopied then
 		local list = copies(self)
-		restore(self, list[1], list[2], self.unitPixelsMarked)
+		restore(self, list[1], list[2])
 		self.worldCopied = false
 	end
 end
@@ -1440,7 +1540,7 @@ end
 function Stage:restoreScene(sharpness)
 	if self.sceneCopied then
 		local list = copies(self)
-		restore(self, list[3], list[4], false)
+		restore(self, list[3], list[4])
 		self.sceneCopied = false
 		if sharpness then
 			-- The copy of the scene is free now: it takes the picture as it is, for the sharpening.
@@ -1467,21 +1567,31 @@ local function activate(self, shader, now)
 	shader:SetUniform('iconRule', rule[1], rule[2], rule[3], rule[4])
 end
 
--- One flat quad per unit, for its icon or its bar.
-local function drawQuads(self, shader, now)
+-- One flat quad per unit, for its icon, its bar or its plate; or per feature, for its plate.
+local function drawQuads(self, shader, now, features, fade)
 	activate(self, shader, now)
+	if fade then
+		shader:SetUniform('fade', fade[1], fade[2])
+	end
 	for i = 1, #self.batchList do
 		local batch = self.batchList[i]
-		if batch.count > 0 and batch.kind == UNIT then
+		if batch.count > 0 and (features and batch.kind.feature or batch.kind == UNIT and not features) then
 			batch.quads:DrawArrays(GL.TRIANGLE_STRIP, 4, 0, batch.count)
 		end
 	end
 	shader:Deactivate()
 end
 
--- Draws the models of the units, or of the features, with the shader that is on.
--- @param game table|nil the game's own shader: it takes the settings of each batch's look
-local function drawModels(self, kind, game)
+-- Draws the models of a kind.
+-- @param shader table the shader for them; nil for the shader of the kind's own look
+-- @param fade table|nil for features: the distances where the game makes them smaller and where they are gone
+local function drawModels(self, kind, now, shader, fade)
+	local look = not shader and self.gameLook[kind]
+	shader = shader or self.shaders[kind]
+	activate(self, shader, now)
+	if fade then
+		shader:SetUniform('fade', fade[1], fade[2])
+	end
 	local last = nil
 	for i = 1, #self.batchList do
 		local batch = self.batchList[i]
@@ -1489,13 +1599,19 @@ local function drawModels(self, kind, game)
 			flush(self, batch)
 			last = batch
 			gl[kind.textures](batch.textureDef, true)
-			local material = game and batch.material
-			if material then
+			local material = batch.material
+			if look and material then
+				-- The settings of the game's shader for this look.
 				for unit = 2, 5 do
-					gl.Texture(unit, material[unit - 1])
+					gl.Texture(unit, material[unit - 1] or false)
 				end
-				game:SetUniformInt('bitOptions', material.options)
-				game:SetUniform('baseVertexDisplacement', material.displacement)
+				shader:SetUniformInt('bitOptions', material.options)
+				if kind == UNIT then
+					shader:SetUniform('baseVertexDisplacement', material.displacement)
+				end
+			end
+			if kind ~= PLAN then
+				shader:SetUniform('wind', batch.sways and 1 or 0)
 			end
 			batch.vao:Submit()
 		end
@@ -1503,11 +1619,22 @@ local function drawModels(self, kind, game)
 	if last then
 		gl[kind.textures](last.textureDef, false)
 	end
+	shader:Deactivate()
+end
+
+-- Where the game makes a feature smaller and where it is gone, from the camera (updateFeatureFadeDistances
+-- in luarules/gadgets/cus_gl4.lua).
+local function featureFade(self)
+	local fade = self.fade or {}
+	fade[2] = Spring.GetConfigInt('FeatureDrawDistance', 10000)
+	fade[1] = Spring.GetConfigInt('FeatureFadeDistance', math.floor(fade[2] * 0.8))
+	self.fade = fade
+	return fade
 end
 
 --- In DrawShadowUnitsLua, where the game has drawn the shadows of the live units, and those of its
---- trees, rocks and wrecks in the same step: the shadow map is wiped, and the recorded units and the
---- features of the stage go into it. The ground follows after this call.
+--- trees, rocks and wrecks in the same step: the shadow map is wiped, and the recorded units and
+--- features go into it. The ground follows after this call.
 function Stage:drawShadows(playhead)
 	gl.DepthMask(true)
 	gl.Clear(GL.DEPTH_BUFFER_BIT, 1)
@@ -1515,69 +1642,66 @@ function Stage:drawShadows(playhead)
 	gl.Culling(GL.BACK)
 	flushPoses(self)
 	local now = playhead - (self.base or playhead)
-	activate(self, self.shadowShader, now)
-	drawModels(self, UNIT)
-	self.shadowShader:Deactivate()
-	activate(self, self.featureShader, now)
-	self.featureShader:SetUniform('fadeDistance', Spring.GetConfigFloat('FeatureFadeDistance', 4500))
-	drawModels(self, FEATURE)
-	self.featureShader:Deactivate()
+	local fade = featureFade(self)
+	drawModels(self, UNIT, now, self.shadowShader)
+	drawModels(self, FEATURE, now, self.featureShader, fade)
+	drawModels(self, TREE, now, self.featureShader, fade)
 	gl.Texture(0, false)
 end
 
---- Draws the recorded units as they were at `playhead` (a frame, with a fraction), on their ground
---- plates.
+--- Draws the recorded world as it was at `playhead` (a frame, with a fraction): the ground plates,
+--- the planned buildings, the units, and the trees, rocks and wrecks.
 function Stage:drawUnits(playhead)
 	local now = playhead - (self.base or playhead)
-	if self.plateTexture then
-		gl.Culling(false)
-		gl.DepthMask(false)
-		gl.DepthTest(GL.LEQUAL)
-		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
-		gl.Texture(0, self.plateTexture)
-		for i = 1, #self.batchList do
-			flush(self, self.batchList[i])
-		end
-		drawQuads(self, self.plateShader, now)
-		gl.Texture(0, false)
+	local fade = featureFade(self)
+	for i = 1, #self.batchList do
+		flush(self, self.batchList[i])
 	end
+	gl.Culling(false)
+	gl.DepthMask(false)
+	gl.DepthTest(GL.LEQUAL)
+	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+	if self.featurePlateTexture then
+		gl.Texture(0, self.featurePlateTexture)
+		drawQuads(self, self.plateShader, now, true, fade)
+	end
+	if self.plateTexture then
+		gl.Texture(0, self.plateTexture)
+		drawQuads(self, self.plateShader, now, false, NO_FADE)
+	end
+	gl.Texture(0, false)
 	-- The planned buildings come before the units and write their depth, as in the game.
 	gl.Culling(GL.BACK)
 	gl.DepthMask(true)
-	gl.DepthTest(GL.LEQUAL)
-	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
 	gl.PolygonOffset(1, 1)
 	flushPoses(self)
-	activate(self, self.planShader, now)
-	drawModels(self, PLAN)
-	self.planShader:Deactivate()
+	drawModels(self, PLAN, now, self.planShader)
 	gl.PolygonOffset(false)
-	gl.Blending(false)
-	local shader = self.gameShader
-	if shader then
-		-- As the game draws its units (ExecuteDrawPass in luarules/gadgets/cus_gl4.lua).
-		local look = self.look
-		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
-		gl.Texture(6, '$shadow')
-		gl.Texture(7, '$reflection')
+	-- As the game draws its units and features (ExecuteDrawPass in luarules/gadgets/cus_gl4.lua). The
+	-- shadow map holds the recorded world by now.
+	local look = self.look
+	local shadowed = Spring.HaveShadows()
+	gl.Texture(2, '$shadow') -- for the plain look
+	gl.Texture(6, '$shadow')
+	gl.Texture(7, '$reflection')
+	gl.Texture(8, '$info')
+	if look then
 		gl.Texture(9, look.lookup)
 		gl.Texture(10, look.noise)
-		activate(self, shader, now)
-		drawModels(self, UNIT, shader)
-		shader:Deactivate()
-		for unit = 2, 10 do
-			gl.Texture(unit, false)
-		end
-		gl.Blending(false)
-	else
-		shader = self.unitShader
-		activate(self, shader, now)
-		-- The units stand in the shadows of the recorded world: the shadow map holds it by now.
-		shader:SetUniform('shadowed', Spring.HaveShadows() and gl.Texture(2, '$shadow') and 1 or 0)
-		drawModels(self, UNIT)
-		shader:Deactivate()
-		gl.Texture(2, false)
 	end
+	for _, kind in ipairs(MODEL_KINDS) do
+		if not self.gameLook[kind] then
+			local shader = self.shaders[kind]
+			shader:Activate()
+			shader:SetUniform('shadowed', shadowed and 1 or 0)
+			shader:Deactivate()
+		end
+		drawModels(self, kind, now, nil, kind.feature and fade or nil)
+	end
+	for unit = 2, 10 do
+		gl.Texture(unit, false)
+	end
+	gl.Blending(false)
 	gl.Culling(false)
 end
 
@@ -1655,13 +1779,12 @@ function Stage:delete()
 	self.poseBuffer:Delete()
 	self.quad:Delete()
 	self.ribbon:Delete()
-	for _, shader in ipairs({ self.unitShader, self.planShader, self.shadowShader, self.featureShader, self.plateShader, self.patchShader, self.barShader, self.iconShader, self.ribbonShader, self.flashShader }) do
+	for _, shader in ipairs({ self.shaders[UNIT], self.shaders[FEATURE], self.planShader, self.shadowShader, self.featureShader, self.plateShader, self.patchShader, self.barShader, self.iconShader, self.ribbonShader, self.flashShader }) do
 		shader:Finalize()
 	end
-	if self.gameShader then
-		self.gameShader:Finalize()
+	if self.shaders[TREE] ~= self.shaders[FEATURE] then
+		self.shaders[TREE]:Finalize()
 	end
-	self.unitShader = nil
 	if self.restoreShader then
 		gl.DeleteShader(self.restoreShader)
 		gl.DeleteShader(self.sharpenShader)

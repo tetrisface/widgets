@@ -100,6 +100,7 @@ local function report()
 		types = types + 1
 	end
 	say(string.format('poses: %d types read, %d pieces', types, poses.count))
+	say(string.format('features: %d on the map, %d events kept', #Spring.GetAllFeatures(), features and features:size() or -1))
 	probe.stand = keeper()
 	probe.check = View.new(history, codec, probe.stand)
 	probe.errors, probe.missing, probe.seekMs, probe.worstSeek, probe.seeks, probe.at, probe.garbage = {}, 0, 0, 0, 0, 1, 0

@@ -1,4 +1,4 @@
--- luacheck: globals pcall type tonumber Game WeaponDefs FeatureDefs Engine
+-- luacheck: globals pcall type tonumber tostring setmetatable pairs ipairs next unpack error Game WeaponDefs FeatureDefs Engine
 -- luacheck: no self
 function widget:GetInfo()
 	return {
@@ -19,8 +19,9 @@ end
 
 -- The widget wires the modules to the game. include/: codec (world values as u16), history (the
 -- recorded log), ballistics (the flight of a shot), recorder (game events to records), poses (how
--- each type of unit looks at work), view (the recorded world at a frame), timeline (the clock of the
--- rewind), stage_gl4 (the drawing in the world), panel (the bar on the screen).
+-- each type of unit looks at work), features (the trees, rocks and wrecks over time), view (the
+-- recorded world at a frame), timeline (the clock of the rewind), stage_gl4 (the drawing in the
+-- world), panel (the bar on the screen).
 -- include() hands the module this widget's environment; BAR's sandbox runs a VFS.Include without
 -- one in an empty environment.
 local INCLUDE = 'Widgets/gui_game_rewind/include/'
@@ -29,6 +30,7 @@ local History = include(INCLUDE .. 'history.lua')
 local Ballistics = include(INCLUDE .. 'ballistics.lua')
 local Recorder = include(INCLUDE .. 'recorder.lua')
 local Poses = include(INCLUDE .. 'poses.lua')
+local Features = include(INCLUDE .. 'features.lua')
 local View = include(INCLUDE .. 'view.lua')
 local Timeline = include(INCLUDE .. 'timeline.lua')
 local Stage = include(INCLUDE .. 'stage_gl4.lua')
@@ -57,6 +59,7 @@ local chipList
 local ui = { menu = false, hover = nil, hoverValue = nil, hoverX = nil, dragging = false, state = {} }
 
 local codec, history, recorder, poses, view, timeline
+local features -- nil when the rewind cannot be drawn
 local liveSelection = {} -- what was selected when the rewind started
 local stage -- nil when the graphics card or the engine cannot draw the rewind
 local myAllyTeam, fullView = nil, false
@@ -66,6 +69,7 @@ local factoryDef = {} -- of those, the factories: they open while they build
 local builtAt = {} -- per factory in sight: the last frame it was seen building
 local treeDef = {} -- feature types the game draws as trees
 local plateDef = {} -- unit types with a dark plate on the ground under them: its size and its place in the game's plate picture
+local featurePlateDef = {} -- the same for wrecks
 -- A plan is a building in a builder's queue. It is recorded like a unit that stands still, under an
 -- ID from PLAN_BASE on, which no unit has.
 local PLAN_BASE = 32768
@@ -302,6 +306,9 @@ function widget:GameFrame(n)
 		checkHidden()
 		poses:check(n)
 		watchQueues()
+		if features then
+			features:trim(history:range() or n)
+		end
 	end
 end
 
@@ -319,14 +326,28 @@ local function range()
 	return first, max(first, last - recorder.interval - 1)
 end
 
--- A tree, a rock or a wreck of the live game goes on the stage for its shadow. The game draws a tree
--- at 0.9 to 1.1 of its size, by its ID (TREE_RANDOMIZATION in modelmaterials_gl4/templates/cus_gl4.vert.glsl).
-local function addFeature(featureID)
+-- A tree, a rock or a wreck of the live game.
+local function readFeature(featureID)
 	local x, y, z = Spring.GetFeaturePosition(featureID)
 	if x then
-		local featureDefID = Spring.GetFeatureDefID(featureID)
-		local size = treeDef[featureDefID] and 0.9 + 0.2 * (featureID % 65536 * 0.01 % 1) or 1
-		stage:feature(featureID, featureDefID, x, y, z, Spring.GetFeatureHeading(featureID) * math.pi / 32768, size)
+		return Spring.GetFeatureDefID(featureID), x, y, z, Spring.GetFeatureHeading(featureID) * math.pi / 32768, Spring.GetFeatureTeam(featureID)
+	end
+end
+
+-- The game draws a tree at 0.9 to 1.1 of its size, by its ID (TREE_RANDOMIZATION in
+-- modelmaterials_gl4/templates/cus_gl4.vert.glsl).
+local function putFeature(featureID, featureDefID, x, y, z, heading, team)
+	local size = treeDef[featureDefID] and 0.9 + 0.2 * (featureID % 65536 * 0.01 % 1) or 1
+	stage:feature(featureID, featureDefID, x, y, z, heading, size, team)
+end
+
+-- The game draws a dark plate on the ground under this live wreck. The stage takes it out of the
+-- picture, as it does under a live building.
+local function addLiveFeaturePlate(featureID)
+	local plate = featurePlateDef[Spring.GetFeatureDefID(featureID) or false]
+	if plate then
+		local _, x, y, z, heading = readFeature(featureID)
+		stage:livePlate(-1 - featureID, x, y, z, heading, plate[1], plate[2])
 	end
 end
 
@@ -338,6 +359,7 @@ local function leave()
 	recorder.eager = false
 	Spring.SelectUnitArray(liveSelection)
 	view:forgetAll()
+	features:stop()
 	ui.menu, ui.dragging = false, false
 	layout = nil
 	stage.clear()
@@ -365,17 +387,32 @@ local function whileRewinding(action)
 	end
 end
 
-widget.FeatureCreated = whileRewinding(function(_, featureID)
-	addFeature(featureID)
-end)
+function widget:FeatureCreated(featureID)
+	if features then
+		features:created(Spring.GetGameFrame(), featureID)
+		if timeline.rewinding then
+			safely(addLiveFeaturePlate, featureID)
+		end
+	end
+end
 
-widget.FeatureDestroyed = whileRewinding(function(_, featureID)
-	stage:featureGone(featureID)
-end)
+function widget:FeatureDestroyed(featureID)
+	if features then
+		features:destroyed(Spring.GetGameFrame(), featureID)
+		if timeline.rewinding then
+			stage:livePlateGone(-1 - featureID)
+		end
+	end
+end
 
 local function show()
 	local frame = floor(timeline.playhead)
-	if frame ~= view.frame and not view:advance(frame) then
+	if frame == view.frame then
+		return
+	end
+	if view:advance(frame) then
+		features:show(frame)
+	else
 		leave()
 	end
 end
@@ -391,9 +428,10 @@ local function start(secondsBack, playing)
 	liveSelection = Spring.GetSelectedUnits()
 	Spring.SelectUnitArray({})
 	timeline:enter(head)
-	local features = Spring.GetAllFeatures()
-	for i = 1, #features do
-		addFeature(features[i])
+	local lying = Spring.GetAllFeatures()
+	features:start(lying)
+	for i = 1, #lying do
+		addLiveFeaturePlate(lying[i])
 	end
 	local live = recorder.all
 	for i = 1, #live do
@@ -703,10 +741,36 @@ function widget:Initialize()
 		local params = featureDef.customParams
 		treeDef[featureDefID] = ((params and params.treeshader == 'yes') or knownTrees[featureDef.name]) and true or nil
 	end
-	-- The same shader marks the pixels of a unit, since October 2026. The stage needs the mark to wipe the
-	-- live units and leave the trees; without it the wipe takes both.
+	-- The plates under wrecks (gui_ground_ao_plates_features_gl4.lua), found by the game's own lookup.
+	-- It gets no texture functions, so it makes no texture of its own: a plate that is not in the
+	-- game's one picture of all plates is left to the game.
+	local featurePlates
+	local included, lookup = pcall(VFS.Include, 'LuaUI/Include/GroundAOAtlas.lua', {
+		table = setmetatable({ sortedKeys = function(of)
+			local keys = {}
+			for key in pairs(of) do
+				keys[#keys + 1] = key
+			end
+			table.sort(keys)
+			return keys
+		end }, { __index = table }),
+		math = math, string = string, type = type, tonumber = tonumber, tostring = tostring, pairs = pairs, ipairs = ipairs, next = next,
+		pcall = pcall, select = select, unpack = unpack, error = error, setmetatable = setmetatable,
+		VFS = VFS, GL = GL, gl = {}, Spring = { Echo = function() end, GetConfigInt = Spring.GetConfigInt },
+	})
+	if included and type(lookup) == 'table' and lookup.Create then
+		local read, list = pcall(VFS.Include, 'unittextures/decals_features/featureaoplates_atlas.lua')
+		local made, result = pcall(lookup.Create, read and list or {}, 'unittextures/decals_features', FeatureDefs, 'feature')
+		featurePlates = made and read and list.atlasimage
+		for featureDefID, plate in pairs(featurePlates and result.plates or {}) do
+			local uv = plate.uv
+			if plate.atlasIndex == 0 and uv then
+				-- 0.66: how dark the game makes the plate of a wreck
+				featurePlateDef[featureDefID] = { plate.sizeX, plate.sizeZ, plate.alpha * 0.66, uv[1], uv[4], uv[2], uv[3] }
+			end
+		end
+	end
 	local read, unitShader = pcall(VFS.LoadFile, 'modelmaterials_gl4/templates/cus_gl4.frag.glsl')
-	local unitPixelsMarked = read and type(unitShader) == 'string' and unitShader:find('float(outlineID & 255u) / 255.0, 1.0,', 1, true) ~= nil
 	local gravity = Game.gravity / (Game.gameSpeed * Game.gameSpeed)
 	for weaponDefID, weaponDef in pairs(WeaponDefs) do
 		weaponProfile[weaponDefID] = Ballistics.profile(weaponDef, gravity) or false
@@ -787,35 +851,43 @@ function widget:Initialize()
 		matrix = Spring.GetUnitPieceMatrix,
 	})
 	timeline = Timeline.new({ framesPerSecond = Game.gameSpeed })
-	-- The game's fragment shader for units, with the settings the game gives it for the picture pass
-	-- (modelmaterials_gl4/templates/defaultMaterialTemplate.lua and luarules/gadgets/cus_gl4.lua). The
-	-- stage draws the recorded units with it, so they look as the live ones do.
+	-- The game's fragment shader for units and features, with the settings the game gives it for the
+	-- picture pass (modelmaterials_gl4/templates/defaultMaterialTemplate.lua and
+	-- luarules/gadgets/cus_gl4.lua). The stage draws the recorded world with it, so it looks as the
+	-- live one does.
 	local look
 	if read and type(unitShader) == 'string' then
-		local settings = {
+		local settings = table.concat({
 			'#version 430 core', '#extension GL_ARB_uniform_buffer_object : require', '#extension GL_ARB_shader_storage_buffer_object : require',
 			'#extension GL_ARB_shading_language_420pack: require', '#define RENDERING_MODE 0', '#define SUNMULT pbrParams[6]',
 			'#define EXPOSURE pbrParams[7]', '#define SPECULAR_AO', '#define ROUGHNESS_AA 1.0',
 			'#define ENV_SMPL_NUM ' .. Spring.GetConfigInt('ENV_SMPL_NUM', 64), '#define USE_ENVIRONMENT_DIFFUSE 1', '#define USE_ENVIRONMENT_SPECULAR 1',
-			'#define TONEMAP(c) CustomTM(c)', '#define SHIFT_RGBHSV', '#define USEQUATERNIONS ' .. ((Engine.FeatureSupport and Engine.FeatureSupport.transformsInGL4) and 1 or 0),
-			'#define ENABLE_OPTION_HEALTH_TEXTURING 1', '#define ENABLE_OPTION_TREADS 1', '#define ENABLE_OPTION_HEALTH_DISPLACE 1', '',
-		}
+			'#define TONEMAP(c) CustomTM(c)', '#define SHIFT_RGBHSV', '#define USEQUATERNIONS ' .. ((Engine.FeatureSupport and Engine.FeatureSupport.transformsInGL4) and 1 or 0), '',
+		}, '\n')
+		local body = unitShader:gsub('%%%%[%a_]+%%%%', '')
 		-- The looks the game has for a unit, by its textures and its kind, as the game sorts them. The
 		-- options are bits: shadows 1, normal map 2, shade per vertex 8, lights that flash 16, damage
-		-- toward the wreck's textures 128, the damage look of raptors 512, fog 1024. The moving tracks
-		-- and the shaking of damaged units need the live unit and are left out.
+		-- toward the wreck's textures 128, the damage look of raptors 512, fog 1024, wind 2048, a matte
+		-- surface 4096. The moving tracks and the shaking of damaged units need the live unit and are
+		-- left out.
+		local BLANK = 'unittextures/blank_normal.dds'
 		local WRECKS = {
 			arm = { 'unittextures/Arm_wreck_color.dds', 'unittextures/Arm_wreck_other.dds', 'unittextures/Arm_wreck_color_normal.dds' },
 			cor = { 'unittextures/cor_color_wreck.dds', 'unittextures/cor_other_wreck.dds', 'unittextures/cor_color_wreck_normal.dds' },
 			leg = { 'unittextures/leg_wreck_color.dds', 'unittextures/leg_wreck_shader.dds', 'unittextures/leg_wreck_normal.dds' },
 		}
+		local WRECK_NORMAL = { ['arm_wreck_color.dds'] = WRECKS.arm[3], ['cor_color_wreck.dds'] = WRECKS.cor[3], ['leg_wreck_color.dds'] = WRECKS.leg[3] }
 		look = {
-			fragment = table.concat(settings, '\n') .. (unitShader:gsub('%%%%[%a_]+%%%%', '')),
+			fragment = {
+				unit = settings .. '#define ENABLE_OPTION_HEALTH_TEXTURING 1\n#define ENABLE_OPTION_TREADS 1\n#define ENABLE_OPTION_HEALTH_DISPLACE 1\n' .. body,
+				feature = settings .. '#define USE_LOSMAP\n' .. body,
+				tree = settings .. '#define USE_LOSMAP\n#define HASALPHASHADOWS\n#define TREE_RANDOMIZATION\n' .. body,
+			},
 			lookup = 'modelmaterials_gl4/brdf_0.png', noise = 'LuaUI/images/noisetextures/noise64_cube_3.dds',
 			material = function(unitDefID)
 				local unitDef = UnitDefs[unitDefID]
 				local params = unitDef.customParams
-				local normal = params.normaltex and VFS.FileExists(params.normaltex) and params.normaltex or 'unittextures/blank_normal.dds'
+				local normal = params.normaltex and VFS.FileExists(params.normaltex) and params.normaltex or BLANK
 				local wreck = WRECKS[(unitDef.model.textures.tex1 or ''):lower():sub(1, 3)]
 				local options = 1027
 				if params.useskinning then
@@ -829,15 +901,33 @@ function widget:Initialize()
 				wreck = wreck or { normal, normal, normal }
 				return { key = options .. ' ' .. displacement, options = options, displacement = displacement, normal, wreck[1], wreck[2], wreck[3] }
 			end,
+			-- A tree, a wreck, a thing of metal, or any other feature (the game's "Init Feature bins").
+			featureMaterial = function(featureDefID)
+				local featureDef = FeatureDefs[featureDefID]
+				local name, params = featureDef.name, featureDef.customParams or {}
+				local tex1 = featureDef.model.textures.tex1 or ''
+				local normal = params.normaltex and VFS.FileExists(params.normaltex) and params.normaltex or WRECK_NORMAL[tex1:lower()]
+				for _, ending in ipairs(normal and {} or { '_normals.', '_normal.' }) do
+					local path = 'unittextures/' .. tex1:gsub('%.', ending)
+					normal = normal or (VFS.FileExists(path) and path)
+				end
+				local tree = treeDef[featureDefID] and not name:find('raptor_egg', 1, true)
+				local shiny = name:find('raptor_egg', 1, true) or name:find('_dead', 1, true) or name:find('_heap', 1, true) or name:find('pilha_crystal', 1, true) or params.cuspbr
+				local options = tree and 1027 + 2048 + 4096 or shiny and 1027 or 1027 + 4096
+				normal = normal or BLANK
+				return { key = options .. ' ' .. normal:lower(), options = options, tree = tree or nil, normal }
+			end,
 		}
 	end
 	local made, result = pcall(Stage.new, {
-		weapon = weapon, arc = Ballistics.arc, poses = poses, unitPixelsMarked = unitPixelsMarked,
-		plate = function(unitDefID) return plateDef[unitDefID] end, plateTexture = plates.atlasimage, look = look,
+		weapon = weapon, arc = Ballistics.arc, poses = poses, look = look,
+		plate = function(unitDefID) return plateDef[unitDefID] end, plateTexture = plates.atlasimage,
+		featurePlate = function(featureDefID) return featurePlateDef[featureDefID] end, featurePlateTexture = featurePlates,
 	})
 	if made then
 		stage = result
 		view = View.new(history, codec, stage)
+		features = Features.new({ read = readFeature, put = putFeature, take = function(featureID) stage:featureGone(featureID) end })
 	else
 		Spring.Echo('Game Rewind: recording only, the rewind cannot be drawn: ' .. tostring(result))
 	end
