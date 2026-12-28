@@ -88,14 +88,14 @@ do
 
 	local state = { graphMode = 'absolute', graphDeflated = true, groupByAlly = false, selectedAllyTeam = nil, windowAggregation = 4 }
 	local single = Controls.Dropdowns(state, { 0 }, 40)
-	eq(#single, 5, 'no ally team dropdown with one ally team')
+	eq(#single, 6, 'no ally team dropdown with one ally team')
 	local both = Controls.Dropdowns(state, { 1, 0 }, 40)
-	eq(both[4].id, 'selectedAllyTeam', 'ally team dropdown with two ally teams')
-	eq(values(both[4].options), 'false,0,1', 'all teams first, then ally teams in ID order')
-	eq(both[4].selected, 1, 'no ally team selected means all teams')
+	eq(both[5].id, 'selectedAllyTeam', 'ally team dropdown with two ally teams')
+	eq(values(both[5].options), 'false,0,1', 'all teams first, then ally teams in ID order')
+	eq(both[5].selected, 1, 'no ally team selected means all teams')
 	eq(both[1].options[both[1].selected].short, 'Abs', 'graph mode shows its current value')
 	state.selectedAllyTeam = 1
-	eq(Controls.Dropdowns(state, { 0, 1 }, 40)[4].selected, 3, 'a selected ally team is marked')
+	eq(Controls.Dropdowns(state, { 0, 1 }, 40)[5].selected, 3, 'a selected ally team is marked')
 
 	local function side(allyID, gadgetAI) return { allyID = allyID, gadgetAI = gadgetAI } end
 	eq(Controls.DefaultAllyTeam({ side(0, false), side(1, true) }), 0, 'against a gadget AI, the players are shown')
@@ -404,6 +404,41 @@ do
 	near(select(2, GraphModel.EdgesAt(body, tail, 1, 1, 1)), 0.5, 1e-9, 'the body holds the samples before the live end')
 	lo, up = GraphModel.EdgesAt(body, tail, 3, 1, 2)
 	near(up - lo, 1, 1e-9, 'a group of bands spans from its first bottom to its last top')
+end
+
+section('running totals')
+do
+	local keys = StatsEngine.STAT_KEYS
+	-- Inflating windows with a quiet one: team 1 leads early, team 2 late.
+	local raw = { [1] = { 8, 30, 0, 100, 50 }, [2] = { 2, 30, 0, 300, 950 } }
+	local function firstWindows(count)
+		local all = {}
+		for teamID, series in pairs(raw) do
+			all[teamID] = {}
+			for w = 1, count do
+				local delta = {}
+				for _, key in ipairs(keys) do
+					delta[key] = series[w]
+				end
+				all[teamID][w] = delta
+			end
+		end
+		return all
+	end
+	local _, _, _, pwRaw = StatsEngine.ComputeWeightedStats(firstWindows(5), 'laplace')
+
+	local plain = StatsEngine.RunningTotals(pwRaw, { 1, 2 }, 'metalProduced', 5, false)
+	for w, total in ipairs({ 8, 38, 38, 138, 188 }) do
+		near(plain[1][w], total, 1e-9, 'raw: every window so far, after window ' .. w)
+	end
+
+	local weighted = StatsEngine.RunningTotals(pwRaw, { 1, 2 }, 'metalProduced', 5, true)
+	for w = 1, 5 do
+		local _, shown = StatsEngine.ComputeWeightedStats(firstWindows(w), 'laplace')
+		near(weighted[1][w], shown[1].metalProduced, 1e-9, 'time weighted: what the table showed after window ' .. w)
+		near(weighted[1][w] + weighted[2][w], plain[1][w] + plain[2][w], 1e-9, 'the group still adds up to its raw total after window ' .. w)
+	end
+	eq(#StatsEngine.RunningTotals(pwRaw, { 1, 2 }, 'metalProduced', 0, true)[1], 0, 'nothing before the first complete window')
 end
 
 section('live window')
