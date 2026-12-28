@@ -1039,7 +1039,7 @@ local PINE, ROCK, OAK = 1, 2, 4 -- features; the card keeps their types as negat
 -- A graphics card that refuses what the engine refuses (LuaVAOImpl::DrawCheck, LuaVBOImpl::Upload)
 -- and keeps what a draw of the models would put on the screen.
 local function newCard()
-	local card = { models = {}, kept = {}, shadersOn = 0 }
+	local card = { models = {}, kept = {}, shadersOn = 0, quads = {}, quadsAt = {}, copiesAt = {}, copies = 0 }
 
 	local function delete(object)
 		for name, value in pairs(object) do
@@ -1123,22 +1123,32 @@ local function newCard()
 			for i = 1, #self.commands do
 				assert(buffer.defs[i] == self.commands[i], 'instance ' .. i .. ' has the piece data of another model')
 				local at = (i - 1) * buffer.width
-				card.models[#card.models + 1] = { def = self.commands[i], x = buffer.values[at + 1], size = buffer.values[at + 12] }
+				card.models[#card.models + 1] = { def = self.commands[i], x = buffer.values[at + 1], size = buffer.values[at + 12], plate = buffer.values[at + 29], shader = card.shader }
 			end
 		end
+		-- Flat quads: how many of them each shader drew in the frame, and what the screen was then.
 		function array:DrawArrays(_, _, _, instances)
 			check(self, instances or 0)
+			card.quads[card.shader] = (card.quads[card.shader] or 0) + (instances or 0)
+			card.copiesAt[card.shader] = card.copies
+			-- Where the quads of this draw are: the first value of each instance.
+			local places, buffer = {}, self.instances
+			for i = 1, instances or 0 do
+				places[i] = buffer.values[(i - 1) * buffer.width + 1]
+			end
+			table.sort(places)
+			card.quadsAt[card.shader] = table.concat(places, ' ')
 		end
 		array.Delete = delete
 		return array
 	end
 
 	-- A shader of the game's helper. One is on at a time, and what is switched on is switched off.
-	local function shader()
+	local function shader(_, _, name)
 		local made = {}
 		function made.Activate()
 			assert(card.shadersOn == 0, 'a shader is switched on while another is on')
-			card.shadersOn = 1
+			card.shadersOn, card.shader = 1, name
 		end
 		function made.Deactivate()
 			card.shadersOn = card.shadersOn - 1
@@ -1151,6 +1161,9 @@ local function newCard()
 		GetVAO = newArray,
 		CreateShader = function() return 1 end,
 		CreateTexture = function() return 1 end,
+		CopyToTexture = function()
+			card.copies = card.copies + 1
+		end,
 		Texture = function() return true end,
 		Uniform = function(name, value)
 			if name == 'keepFeatures' then
@@ -1179,7 +1192,10 @@ local function newCard()
 	UnitDefs = {
 		[TRUCK] = { height = 20, radius = 20, customParams = {}, model = { textures = textures } },
 		[JEEP] = { height = 10, radius = 10, customParams = {}, model = { textures = textures } },
-		[BOAT] = { height = 15, radius = 30, customParams = {}, model = { textures = { tex1 = 'ship_color.dds', tex2 = 'ship_other.dds' } } },
+		[BOAT] = {
+			height = 15, radius = 30, model = { textures = { tex1 = 'ship_color.dds', tex2 = 'ship_other.dds' } },
+			customParams = { buildinggrounddecaltype = 'decals/Boat_aoplane.dds', buildinggrounddecalsizex = '5', buildinggrounddecalsizey = '4', usebuildinggrounddecal = 'true' },
+		},
 	}
 	local leaves = { tex1 = 'trees_color.dds', tex2 = 'trees_other.dds' }
 	FeatureDefs = {
@@ -1190,7 +1206,13 @@ local function newCard()
 	}
 
 	card.stage = Stage.new({
-		weapon = function() end, arc = function() return 0 end,
+		weapon = function() end, arc = function() return 0 end, plateTexture = 'plates.dds',
+		-- A boat has a plate: 80 by 64 elmos, at a place of its own in the game's plate picture.
+		plate = function(def)
+			if def == BOAT then
+				return { 80, 64, 1, 0.25, 0.5, 0.375, 0.625 }
+			end
+		end,
 		poses = Poses.new({ active = function() end, pieceCount = function() return 0 end, matrix = function() end }),
 	})
 
@@ -1213,12 +1235,12 @@ local function newCard()
 	--- @return table, table the type of the model drawn at each x: in the picture, in the shadow map
 	function card:frame()
 		local stage = self.stage
-		self.models, self.wipedAt = {}, nil
+		self.models, self.wipedAt, self.quads, self.copiesAt, self.copies = {}, nil, {}, {}, 0
 		stage:drawShadows(100)
 		local shadows, sizes = places(self.models)
 		assert(self.shadersOn == 0, 'a shader is left on after the shadow pass')
 		self.models, self.sizes = {}, sizes
-		stage.blockMarkers()
+		stage:beforeDecals()
 		stage:copyWorld()
 		stage:restoreWorld()
 		stage:drawUnits(100)
@@ -1332,6 +1354,55 @@ test('a seek keeps the features, the end of the rewind takes them away', functio
 	eq(shadows[20], JEEP, 'the unit stays until the stage is cleared')
 end)
 
+test('a planned building is drawn see-through, without a shadow, a plate or an icon', function()
+	local card = newCard()
+	local PLAN = 32768 + 5 -- an ID no unit has
+	card:unit(1, BOAT)
+	card.stage.unit(PLAN, BOAT, 0, 1, 1, 400, 0, 0, 0, 100, 400, 0, 0, 0, 100)
+	local picture, shadows = card:frame()
+	eq(picture[400], BOAT, 'the plan is in the picture')
+	eq(shadows[400], nil, 'a plan casts no shadow')
+	for i = 1, #card.models do
+		local model = card.models[i]
+		eq(model.shader, model.x == 400 and 'Game Rewind plans' or 'Game Rewind units', 'the look of the model at x = ' .. model.x)
+	end
+	eq(card.quads['Game Rewind plates'], 1, 'plates under units only')
+	eq(card.stage:count(), 1, 'units on the stage')
+
+	card.stage.unit(PLAN, TRUCK, 0, 1, 1, 400, 0, 0, 0, 100, 400, 0, 0, 0, 100) -- the plan ID went to another plan
+	picture = card:frame()
+	eq(picture[400], TRUCK, 'the plan that has the ID now')
+	card.stage.clear()
+	picture = card:frame()
+	eq(picture[400], nil, 'a seek takes the plans away with the units')
+end)
+
+test('the plates of live buildings go out of the ground, the recorded buildings get theirs', function()
+	local card = newCard()
+	card:unit(1, BOAT)
+	card:unit(2, TRUCK)
+	card.stage:livePlate(70, 900, 0, 0, 0, 80, 64)
+	card.stage:livePlate(71, 950, 0, 0, 0, 80, 64)
+	card:frame()
+	eq(card.quads['Game Rewind ground'], 2, 'plates of the live game painted over with the bare ground')
+	eq(card.copiesAt['Game Rewind ground'], 1, 'that is done on the ground as it was before the game drew on it, and before the picture is kept')
+	eq(card.models[1].def == BOAT and card.models[1].plate or card.models[2].plate, 80, 'the width of the recorded boat\'s plate')
+	eq(card.models[1].def == TRUCK and card.models[1].plate or card.models[2].plate, 0, 'a truck has no plate')
+
+	card.stage:livePlateGone(70) -- it died in the live game
+	card.stage:livePlate(72, 990, 0, 0, 0, 80, 64)
+	card:frame()
+	eq(card.quadsAt['Game Rewind ground'], '950 990', 'where the plates of the live game are painted over')
+	card.stage:livePlateGone(72)
+	card:frame()
+	eq(card.quadsAt['Game Rewind ground'], '950', 'the plate that is left')
+
+	card.stage:clearLivePlates()
+	card:frame()
+	eq(card.quads['Game Rewind ground'], nil, 'nothing to paint over')
+	eq(card.copies, 4, 'no copy of the bare ground without a plate to paint over')
+end)
+
 --------------------------------------------------------------------------------
 print('the widget in a scripted game')
 --------------------------------------------------------------------------------
@@ -1388,10 +1459,46 @@ local function newEngine(unitShader)
 	Spring.GetFeatureHeading = function() return 0 end
 	Game = { maxUnits = 32000, gameSpeed = 30, gravity = 100, mapSizeX = 8192, mapSizeZ = 8192 }
 	WeaponDefs, WG = {}, {}
+	-- The game's interface to the builders' queues: the test plans and cancels buildings through it.
+	local listeners = {}
+	local function listen(event)
+		return function(callback)
+			listeners[event] = callback
+			return { eventName = event, callback = callback }
+		end
+	end
+	engine.queue = { active = {} }
+	WG.BuilderQueueApi = {
+		OnBuildCommandAdded = listen('added'), OnBuildCommandRemoved = listen('removed'),
+		OnUnitCreated = listen('created'), OnUnitFinished = listen('finished'),
+		UnregisterCallback = function(event)
+			listeners[event] = nil
+		end,
+		ForEachActiveBuildCommand = function(callback)
+			for command, entry in pairs(engine.queue.active) do
+				callback(command, entry)
+			end
+		end,
+	}
+	function engine.queue:plan(command, def, x)
+		self.active[command] = { unitDefId = def, teamId = 0, positionX = x, positionZ = 40, rotation = 1 }
+		listeners.added(command, self.active[command])
+	end
+	function engine.queue:cancel(command)
+		self.active[command] = nil
+		listeners.removed(command)
+	end
+	function engine.queue:start(command, unitID)
+		self.active[command] = nil
+		listeners.created(unitID, BOAT, command)
+	end
 	VFS = {
 		PackU16 = function(array) return pack(array, #array) end,
 		UnpackU16 = unpack16,
 		Include = function(path)
+			if path == 'unittextures/decals/unitaoplates_atlas.lua' then
+				return { atlasimage = 'unittextures/decals/unitaoplates_atlas.dds', ['unittextures/decals/boat_aoplane.dds'] = { 0.25, 0.375, 0.5, 0.625, 128, 128 } }
+			end
 			assert(path == 'modelmaterials_gl4/known_feature_trees.lua', 'no such file: ' .. path)
 			return { old_oak = 'treeOak' }
 		end,
@@ -1425,7 +1532,7 @@ local function newEngine(unitShader)
 	--- @return integer, integer models drawn into the shadow map and into the picture
 	function engine:draw()
 		local called = self.widget
-		card.models, card.wipedAt, card.kept = {}, nil, {}
+		card.models, card.wipedAt, card.kept, card.quads = {}, nil, {}, {}
 		called:Update(1 / 60)
 		called:DrawShadowUnitsLua()
 		local shadows = #card.models
@@ -1496,6 +1603,62 @@ test('a rewind puts the recorded units and the trees into the shadow map, the li
 	shadows = engine:draw()
 	eq(shadows, 5, 'the next rewind has the trees of its own start')
 	engine.widget:Shutdown()
+end)
+
+test('a building that was planned at the rewound moment is shown as a plan', function()
+	local engine = startedGame()
+	engine.queue:plan('boat here', BOAT, 3000)
+	engine.queue:plan('truck there', TRUCK, 3100)
+	engine:run(200)
+	engine.queue:cancel('truck there')
+	engine:run(60)
+	engine.queue:start('boat here', 15) -- a builder began the boat
+	engine:run(120)
+
+	local function plans()
+		engine:draw()
+		local found = {}
+		for i = 1, #engine.card.models do
+			local model = engine.card.models[i]
+			if model.shader == 'Game Rewind plans' then
+				found[#found + 1] = math.floor(model.x + 0.5) -- a recorded place is exact to an eighth of an elmo
+			end
+		end
+		table.sort(found)
+		return table.concat(found, ' ')
+	end
+	engine.actions.game_rewind()
+	eq(plans(), '', 'nothing is planned now')
+	engine.actions.game_rewind_back() -- five seconds
+	eq(plans(), '3000', 'the boat was planned, the truck was cancelled')
+	engine.actions.game_rewind_back()
+	eq(plans(), '3000 3100', 'both were planned')
+	engine.widget:Shutdown()
+end)
+
+test('a building made after the rewound moment leaves no plate on the ground', function()
+	local engine = startedGame()
+	engine.actions.game_rewind()
+	engine:draw()
+	eq(engine.card.quads['Game Rewind ground'], 1, 'the plate of the live boat is painted over')
+	for i = 1, #engine.card.models do
+		local model = engine.card.models[i]
+		eq(model.plate, model.def == BOAT and 80 or 0, 'the width of the plate under a recorded unit of type ' .. model.def)
+	end
+
+	engine.units[14] = { def = BOAT, x = 500, z = 500 } -- built while the rewind is on
+	engine.widget:UnitCreated(14, BOAT, 0)
+	engine:draw()
+	eq(engine.card.quads['Game Rewind ground'], 2, 'the plate of the new boat too')
+	engine.units[13] = nil
+	engine.widget:UnitDestroyed(13)
+	engine:draw()
+	eq(engine.card.quads['Game Rewind ground'], 1, 'a boat sank in the live game')
+
+	engine.widget:KeyPress(27, {}, false)
+	engine.actions.game_rewind()
+	engine:draw()
+	eq(engine.card.quads['Game Rewind ground'], 1, 'the next rewind starts from the live boats of its own start')
 end)
 
 test('an error while the rewind is drawn ends the rewind, the widget records on', function()

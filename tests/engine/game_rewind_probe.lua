@@ -183,11 +183,12 @@ local function newest(stream, wanted)
 	end
 end
 
+-- One change of the camera: a target set first is not in the state that is read back at once.
 local function look(distance, x, y, z)
-	if x then
-		Spring.SetCameraTarget(x, y, z, 0)
-	end
 	local state = Spring.GetCameraState()
+	if x then
+		state.px, state.py, state.pz = x, y, z
+	end
 	state.dist, state.height = distance, distance
 	Spring.SetCameraState(state, 0)
 end
@@ -215,8 +216,10 @@ local STEPS = {
 	end,
 	function() save('rewind_1_live.png') enter() end,
 	function() save('rewind_2_head.png') step(-20) end,
+	function() save('rewind_3_back_20s.png') step(-100) end,
+	function() save('rewind_3b_back_120s.png') step(-180) end,
 	function()
-		save('rewind_3_back_20s.png')
+		save('rewind_3c_back_300s.png')
 		-- A shell in the air: the newest shot with a flight of half a second or more.
 		local frame, data, at = newest('shot', function(d, i) return d[i + 1] >= 15 and d[i + 1] <= 200 end)
 		if frame then
@@ -241,9 +244,29 @@ local STEPS = {
 			say('no order in the history')
 		end
 	end,
-	function() save('rewind_6_order.png') timeline.playing = true look(5000) end,
+	function()
+		save('rewind_6_order.png')
+		local _, head = range()
+		seekTo(head - 1800)
+		timeline.playing = true
+		look(5000)
+	end,
 	function() save('rewind_7_far_playing.png') leave() look(1500) end,
-	function() save('rewind_8_live_again.png') end,
+	function()
+		save('rewind_8_live_again.png')
+		-- A building that is planned now: the game's own preview of it, then the rewind's.
+		local count, plan = 0, nil
+		for _, one in pairs(plans) do
+			count, plan = count + 1, plan or one
+		end
+		say('plans now', count)
+		if plan then
+			say('plan', UnitDefs[plan[5]].name, plan[1], plan[2], plan[3], 'heading', plan[4], 'team', plan[6])
+			look(900, plan[1], plan[2], plan[3])
+		end
+	end,
+	function() save('plan_1_live.png') enter() end,
+	function() save('plan_2_rewind.png') leave() end,
 }
 
 function widget:DrawScreenPost()

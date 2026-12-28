@@ -1,4 +1,4 @@
--- luacheck: globals pcall type Game WeaponDefs FeatureDefs
+-- luacheck: globals pcall type tonumber Game WeaponDefs FeatureDefs Engine
 -- luacheck: no self
 function widget:GetInfo()
 	return {
@@ -8,9 +8,11 @@ function widget:GetInfo()
 		date = '2026',
 		license = 'GNU GPL, v2 or later',
 		-- A low layer draws late in a call-in: the stage puts a copy of the screen back in
-		-- DrawScreenEffects, over the health bars and names of the live game, and before the blur
-		-- behind the panels (gfx_guishader, -990000).
-		layer = -96000,
+		-- DrawScreenEffects, over the health bars and names of the live game (-90 and up), and before
+		-- the blur behind the panels (gfx_guishader, -990000). In DrawWorldPreUnit it keeps the ground
+		-- before the game draws the planned buildings of the live game on it (gfx_DrawUnitShape_GL4,
+		-- -9999), so those go with the live units.
+		layer = -9998,
 		enabled = true,
 	}
 end
@@ -60,7 +62,17 @@ local stage -- nil when the graphics card or the engine cannot draw the rewind
 local myAllyTeam, fullView = nil, false
 local mobileDef, heightDef, ignoredDef = {}, {}, {}
 local unfoldingDef = {} -- types whose script gives them another pose when they start to work
+local factoryDef = {} -- of those, the factories: they open while they build
+local builtAt = {} -- per factory in sight: the last frame it was seen building
 local treeDef = {} -- feature types the game draws as trees
+local plateDef = {} -- unit types with a dark plate on the ground under them: its size and its place in the game's plate picture
+-- A plan is a building in a builder's queue. It is recorded like a unit that stands still, under an
+-- ID from PLAN_BASE on, which no unit has.
+local PLAN_BASE = 32768
+local plans = {} -- per plan ID: x, y, z, heading, unit def, team
+local planOf = {} -- the game's name of a queued building -> plan ID
+local freePlans, planCount = {}, 0
+local queueCallbacks -- what was registered with the game's builder queue interface
 local weaponProfile = {} -- per weapon def: Ballistics profile, false for a weapon without shots
 local aiTeam = {} -- teams no player gives orders to
 -- Units in sight that the game itself does not draw (a hat not yet given, a mex under a turret).
@@ -94,6 +106,16 @@ local function readView()
 	return changed
 end
 
+-- The game draws a dark plate on the ground under this live building. In a rewind the stage takes it
+-- out of the picture: the recorded buildings have plates of their own.
+local function addLivePlate(unitID, unitDefID)
+	local plate = plateDef[unitDefID]
+	local x, y, z = Spring.GetUnitPosition(unitID)
+	if plate and x then
+		stage:livePlate(unitID, x, y, z, (Spring.GetUnitHeading(unitID) or 0) * math.pi / 32768, plate[1], plate[2])
+	end
+end
+
 local function addUnit(unitID, unitDefID, unitTeam)
 	unitDefID = unitDefID or spGetUnitDefID(unitID)
 	-- GetUnitIsDead is nil for a unit this player cannot see.
@@ -111,12 +133,62 @@ local function addUnit(unitID, unitDefID, unitTeam)
 	if unfoldingDef[unitDefID] then
 		poses:add(unitID, unitDefID)
 	end
+	if timeline.rewinding then
+		addLivePlate(unitID, unitDefID)
+	end
 end
 
 local function removeUnit(unitID, died)
-	hiddenUnits[unitID] = nil
+	hiddenUnits[unitID], builtAt[unitID] = nil, nil
 	poses:remove(unitID)
 	recorder:unitRemoved(unitID, died)
+	if timeline.rewinding then
+		stage:livePlateGone(unitID)
+	end
+end
+
+-- A building came into a builder's queue (WG.BuilderQueueApi, the interface the game's own Show
+-- Builder Queue draws from). The game puts its preview on the ground, or on the water for a ship.
+local function planAdded(command, entry)
+	if planOf[command] or entry.isCreated or planCount - #freePlans >= 32768 then
+		return
+	end
+	local id = table.remove(freePlans)
+	if not id then
+		id, planCount = PLAN_BASE + planCount, planCount + 1
+	end
+	local x, z, unitDef = entry.positionX, entry.positionZ, UnitDefs[entry.unitDefId]
+	local y = Spring.GetGroundHeight(x, z)
+	if unitDef and unitDef.floatOnWater then
+		y = max(y, -unitDef.waterline)
+	end
+	plans[id], planOf[command] = { x, y - 0.01, z, (entry.rotation or 0) * 16384, entry.unitDefId, entry.teamId }, id
+	recorder:unitAdded(id, entry.unitDefId, entry.teamId)
+end
+
+-- It left the queue: cancelled, or a builder began it.
+local function planRemoved(command)
+	local id = planOf[command]
+	if id then
+		recorder:unitRemoved(id, false)
+		plans[id], planOf[command] = nil, nil
+		freePlans[#freePlans + 1] = id
+	end
+end
+
+-- The interface is another widget's: it can come later than this one, or not at all.
+local function watchQueues()
+	local api = WG.BuilderQueueApi
+	if queueCallbacks or not api or Game.maxUnits > PLAN_BASE then
+		return
+	end
+	queueCallbacks = {
+		api.OnBuildCommandAdded(planAdded),
+		api.OnBuildCommandRemoved(planRemoved),
+		api.OnUnitCreated(function(_, _, command) planRemoved(command) end),
+		api.OnUnitFinished(function(_, command) planRemoved(command) end),
+	}
+	api.ForEachActiveBuildCommand(planAdded)
 end
 
 -- A hidden unit that the game draws now comes into the recording.
@@ -143,6 +215,9 @@ local function lookAgain()
 	local units = Spring.GetAllUnits()
 	for i = 1, #units do
 		addUnit(units[i])
+	end
+	for id, plan in pairs(plans) do
+		recorder:unitAdded(id, plan[5], plan[6])
 	end
 end
 
@@ -226,6 +301,7 @@ function widget:GameFrame(n)
 	if n % CHECK_FRAMES == 0 then
 		checkHidden()
 		poses:check(n)
+		watchQueues()
 	end
 end
 
@@ -266,6 +342,7 @@ local function leave()
 	layout = nil
 	stage.clear()
 	stage:clearFeatures()
+	stage:clearLivePlates()
 	stage:deleteCopies()
 end
 
@@ -317,6 +394,10 @@ local function start(secondsBack, playing)
 	local features = Spring.GetAllFeatures()
 	for i = 1, #features do
 		addFeature(features[i])
+	end
+	local live = recorder.all
+	for i = 1, #live do
+		addLivePlate(live[i], spGetUnitDefID(live[i]))
 	end
 	if secondsBack then
 		timeline:step(-secondsBack, first, head)
@@ -433,7 +514,7 @@ widget.DrawShadowUnitsLua = whileRewinding(function()
 end)
 
 widget.DrawPreDecals = whileRewinding(function()
-	stage.blockMarkers()
+	stage:beforeDecals()
 end)
 
 widget.DrawWorldPreUnit = whileRewinding(function()
@@ -454,7 +535,9 @@ widget.DrawWorldPreParticles = whileRewinding(function(_, drawAboveWater, _, dra
 end)
 
 widget.DrawScreenEffects = whileRewinding(function()
-	stage:restoreScene()
+	-- The game's sharpening widget says how much it sharpens; it is not there when the player has it off.
+	local sharpening = WG.cas
+	stage:restoreScene(sharpening and sharpening.getSharpness and sharpening.getSharpness() or nil)
 	stage:drawEffects(timeline.playhead)
 	-- The blur behind the panels uses a shared copy of the screen: it has to be made again.
 	local copies = WG.screencopymanager
@@ -593,11 +676,25 @@ end
 --------------------------------------------------------------------------------
 
 function widget:Initialize()
+	-- The dark plate the game draws under a building (gui_ground_ao_plates_gl4.lua): the unit def has
+	-- its size in squares of 16 elmos, the game's list has its place in one picture of all plates. A
+	-- plate that is not in that list is left to the game.
+	local found, plates = pcall(VFS.Include, 'unittextures/decals/unitaoplates_atlas.lua')
+	plates = found and type(plates) == 'table' and plates or {}
 	for unitDefID, unitDef in pairs(UnitDefs) do
+		local params = unitDef.customParams
 		mobileDef[unitDefID] = not unitDef.isImmobile
 		heightDef[unitDefID] = unitDef.height or 20
-		ignoredDef[unitDefID] = unitDef.customParams.not_drawn and true or nil
-		unfoldingDef[unitDefID] = unitDef.canFly or (unitDef.isImmobile and (unitDef.activateWhenBuilt or unitDef.onOffable))
+		ignoredDef[unitDefID] = params.not_drawn and true or nil
+		-- A factory opens when it builds: most factories of a game do most of the time.
+		factoryDef[unitDefID] = unitDef.isFactory or nil
+		unfoldingDef[unitDefID] = unitDef.canFly or unitDef.isFactory or (unitDef.isImmobile and (unitDef.activateWhenBuilt or unitDef.onOffable))
+		local rect = params.buildinggrounddecaltype and plates['unittextures/' .. params.buildinggrounddecaltype:lower()]
+		local width, length = tonumber(params.buildinggrounddecalsizex), tonumber(params.buildinggrounddecalsizey)
+		local used = params.usebuildinggrounddecal
+		if rect and width and length and used ~= '0' and used ~= 'false' then
+			plateDef[unitDefID] = { width * 16, length * 16, tonumber(params.buildinggrounddecalalpha) or 1, rect[1], 1 - rect[4], rect[2], 1 - rect[3] }
+		end
 	end
 	-- The trees of the game's unit shader: marked in their def, or in its list of older map features.
 	local listed, knownTrees = pcall(VFS.Include, 'modelmaterials_gl4/known_feature_trees.lua')
@@ -641,10 +738,23 @@ function widget:Initialize()
 		history = history,
 		codec = codec,
 		frame = Spring.GetGameFrame(),
+		-- A plan answers like a unit that stands at its building site.
 		engine = {
-			position = Spring.GetUnitPosition,
-			heading = Spring.GetUnitHeading,
+			position = function(unitID)
+				local plan = plans[unitID]
+				if plan then
+					return plan[1], plan[2], plan[3]
+				end
+				return Spring.GetUnitPosition(unitID)
+			end,
+			heading = function(unitID)
+				local plan = plans[unitID]
+				return plan and plan[4] or Spring.GetUnitHeading(unitID)
+			end,
 			health = function(unitID)
+				if plans[unitID] then
+					return 1, 1
+				end
 				local health, maxHealth, _, _, build = spGetUnitHealth(unitID)
 				if health then
 					return maxHealth > 0 and health / maxHealth or 1, build
@@ -661,12 +771,70 @@ function widget:Initialize()
 	-- The engine sets a unit active when it takes off or starts to work; that starts the script which
 	-- unfolds it.
 	poses = Poses.new({
-		active = Spring.GetUnitIsActive,
+		active = function(unitID)
+			local active = Spring.GetUnitIsActive(unitID)
+			if active ~= nil and factoryDef[spGetUnitDefID(unitID)] then
+				-- A factory stays open between two units of its queue.
+				local frame = Spring.GetGameFrame()
+				if Spring.GetUnitIsBuilding(unitID) then
+					builtAt[unitID] = frame
+				end
+				return frame - (builtAt[unitID] or -1000) <= 90
+			end
+			return active
+		end,
 		pieceCount = function(unitID) return #Spring.GetUnitPieceList(unitID) end,
 		matrix = Spring.GetUnitPieceMatrix,
 	})
 	timeline = Timeline.new({ framesPerSecond = Game.gameSpeed })
-	local made, result = pcall(Stage.new, { weapon = weapon, arc = Ballistics.arc, poses = poses, unitPixelsMarked = unitPixelsMarked })
+	-- The game's fragment shader for units, with the settings the game gives it for the picture pass
+	-- (modelmaterials_gl4/templates/defaultMaterialTemplate.lua and luarules/gadgets/cus_gl4.lua). The
+	-- stage draws the recorded units with it, so they look as the live ones do.
+	local look
+	if read and type(unitShader) == 'string' then
+		local settings = {
+			'#version 430 core', '#extension GL_ARB_uniform_buffer_object : require', '#extension GL_ARB_shader_storage_buffer_object : require',
+			'#extension GL_ARB_shading_language_420pack: require', '#define RENDERING_MODE 0', '#define SUNMULT pbrParams[6]',
+			'#define EXPOSURE pbrParams[7]', '#define SPECULAR_AO', '#define ROUGHNESS_AA 1.0',
+			'#define ENV_SMPL_NUM ' .. Spring.GetConfigInt('ENV_SMPL_NUM', 64), '#define USE_ENVIRONMENT_DIFFUSE 1', '#define USE_ENVIRONMENT_SPECULAR 1',
+			'#define TONEMAP(c) CustomTM(c)', '#define SHIFT_RGBHSV', '#define USEQUATERNIONS ' .. ((Engine.FeatureSupport and Engine.FeatureSupport.transformsInGL4) and 1 or 0),
+			'#define ENABLE_OPTION_HEALTH_TEXTURING 1', '#define ENABLE_OPTION_TREADS 1', '#define ENABLE_OPTION_HEALTH_DISPLACE 1', '',
+		}
+		-- The looks the game has for a unit, by its textures and its kind, as the game sorts them. The
+		-- options are bits: shadows 1, normal map 2, shade per vertex 8, lights that flash 16, damage
+		-- toward the wreck's textures 128, the damage look of raptors 512, fog 1024. The moving tracks
+		-- and the shaking of damaged units need the live unit and are left out.
+		local WRECKS = {
+			arm = { 'unittextures/Arm_wreck_color.dds', 'unittextures/Arm_wreck_other.dds', 'unittextures/Arm_wreck_color_normal.dds' },
+			cor = { 'unittextures/cor_color_wreck.dds', 'unittextures/cor_other_wreck.dds', 'unittextures/cor_color_wreck_normal.dds' },
+			leg = { 'unittextures/leg_wreck_color.dds', 'unittextures/leg_wreck_shader.dds', 'unittextures/leg_wreck_normal.dds' },
+		}
+		look = {
+			fragment = table.concat(settings, '\n') .. (unitShader:gsub('%%%%[%a_]+%%%%', '')),
+			lookup = 'modelmaterials_gl4/brdf_0.png', noise = 'LuaUI/images/noisetextures/noise64_cube_3.dds',
+			material = function(unitDefID)
+				local unitDef = UnitDefs[unitDefID]
+				local params = unitDef.customParams
+				local normal = params.normaltex and VFS.FileExists(params.normaltex) and params.normaltex or 'unittextures/blank_normal.dds'
+				local wreck = WRECKS[(unitDef.model.textures.tex1 or ''):lower():sub(1, 3)]
+				local options = 1027
+				if params.useskinning then
+					wreck = nil
+				elseif params.israptor then
+					options, wreck = 1027 + 8 + 16 + 512, nil
+				elseif wreck then
+					options = 1027 + 8 + 16 + 128
+				end
+				local displacement = wreck and params.isscavenger and 0.4 or 0
+				wreck = wreck or { normal, normal, normal }
+				return { key = options .. ' ' .. displacement, options = options, displacement = displacement, normal, wreck[1], wreck[2], wreck[3] }
+			end,
+		}
+	end
+	local made, result = pcall(Stage.new, {
+		weapon = weapon, arc = Ballistics.arc, poses = poses, unitPixelsMarked = unitPixelsMarked,
+		plate = function(unitDefID) return plateDef[unitDefID] end, plateTexture = plates.atlasimage, look = look,
+	})
 	if made then
 		stage = result
 		view = View.new(history, codec, stage)
@@ -677,6 +845,7 @@ function widget:Initialize()
 	widget:ViewResize()
 	readView()
 	lookAgain()
+	watchQueues()
 	for name, action in pairs(ACTIONS) do
 		widgetHandler:AddAction(name, action, nil, 'p')
 	end
@@ -685,6 +854,10 @@ end
 function widget:Shutdown()
 	if timeline then
 		leave()
+	end
+	local api = WG.BuilderQueueApi
+	for i = 1, queueCallbacks and api and #queueCallbacks or 0 do
+		api.UnregisterCallback(queueCallbacks[i].eventName, queueCallbacks[i].callback)
 	end
 	for name in pairs(ACTIONS) do
 		widgetHandler:RemoveAction(name)
