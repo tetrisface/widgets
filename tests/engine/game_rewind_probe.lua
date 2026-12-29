@@ -185,12 +185,17 @@ local function newest(stream, wanted)
 end
 
 -- One change of the camera: a target set first is not in the state that is read back at once.
-local function look(distance, x, y, z)
+--- @param low boolean|nil look from the side, not from above: legs and slopes show
+local function look(distance, x, y, z, low)
 	local state = Spring.GetCameraState()
 	if x then
 		state.px, state.py, state.pz = x, y, z
 	end
 	state.dist, state.height = distance, distance
+	if state.rx then
+		probe.fromAbove = probe.fromAbove or state.rx
+		state.rx = low and 2.0 or probe.fromAbove
+	end
 	Spring.SetCameraState(state, 0)
 end
 
@@ -204,6 +209,35 @@ local function seekTo(frame)
 	local first, head = range()
 	timeline.playing = false
 	timeline:seek(frame, first, head)
+end
+
+-- The first unit of a list that `wanted` accepts.
+local function find(list, wanted)
+	for i = 1, #list do
+		if wanted(list[i]) then
+			return list[i]
+		end
+	end
+end
+
+local function lookAt(unitID, distance, low)
+	local x, y, z = Spring.GetUnitPosition(unitID)
+	if x then
+		look(distance, x, y, z, low)
+	end
+end
+
+local function nameOf(unitID)
+	local def = UnitDefs[Spring.GetUnitDefID(unitID) or 0]
+	return def and def.name or '?'
+end
+
+-- How often the game called the widget between the ground and the units, for the late picture of the ground.
+local lateCopy = widget.DrawUnitsPostDeferred
+probe.late = 0
+function widget:DrawUnitsPostDeferred()
+	probe.late = probe.late + 1
+	return lateCopy(self)
 end
 
 -- What to do, one step per picture; each step waits for the screen to settle before the next.
@@ -267,7 +301,142 @@ local STEPS = {
 		end
 	end,
 	function() save('plan_1_live.png') enter() end,
-	function() save('plan_2_rewind.png') leave() end,
+	function()
+		save('plan_2_rewind.png')
+		leave()
+		-- A unit that walks now: the game's picture of it, then the rewind's of a second and of one and a half before.
+		local with, without = 0, 0
+		for _, walk in pairs(poses.walk) do
+			with, without = with + (walk and 1 or 0), without + (walk and 0 or 1)
+		end
+		say('walks: types with a walk', with, 'types without one', without, 'calls for the late ground picture', probe.late)
+		local walker = find(recorder.mobile, function(id)
+			local _, _, _, speed = Spring.GetUnitVelocity(id)
+			return poses.walk[Spring.GetUnitDefID(id)] and speed and speed > 0.5
+		end)
+		if walker then
+			local walk = poses.walk[Spring.GetUnitDefID(walker)]
+			local state = Spring.GetCameraState()
+			say('walker', nameOf(walker), 'frames kept', walk.frames, 'pieces', walk.pieces, 'elmos per cycle', walk.stride, 'camera', state.name, state.rx)
+			lookAt(walker, 220, true)
+		end
+	end,
+	function() save('walk_1_live.png') enter() end,
+	function() save('walk_2_rewind.png') step(-0.2) end,
+	function() save('walk_3_a_bit_back.png') step(-0.2) end,
+	function()
+		save('walk_4_more_back.png')
+		leave()
+		-- A unit that leans: on a slope, or a plane in a turn.
+		local leaning, most = 0, nil
+		for i = 1, #recorder.mobile do
+			local id = recorder.mobile[i]
+			local lean = math.abs(recorder.klx[id]) + math.abs(recorder.klz[id])
+			if lean > 0.1 then
+				leaning = leaning + 1
+				if not most or lean > math.abs(recorder.klx[most]) + math.abs(recorder.klz[most]) then
+					most = id
+				end
+			end
+		end
+		say('units that lean', leaning, 'of', #recorder.mobile)
+		if most then
+			say('leans most', nameOf(most), recorder.klx[most], recorder.klz[most])
+			lookAt(most, 260, true)
+		end
+	end,
+	function() save('lean_1_live.png') enter() end,
+	function()
+		save('lean_2_rewind.png')
+		leave()
+		look(1500)
+		local hurt = find(recorder.all, function(id) return recorder.hp[id] < 220 and recorder.build[id] >= 254 and not plans[id] end)
+		if hurt then
+			say('hurt unit', nameOf(hurt), 'health of 255', recorder.hp[hurt])
+			lookAt(hurt, 500)
+		end
+	end,
+	function() save('bars_1_live.png') enter() end,
+	function()
+		save('bars_2_rewind.png')
+		leave()
+		local growing = recorder.nano[1]
+		if growing then
+			say('unit under construction', nameOf(growing), 'progress of 253', recorder.build[growing])
+			lookAt(growing, 500)
+		end
+	end,
+	function() save('bars_3_build_live.png') enter() end,
+	function()
+		save('bars_4_build_rewind.png')
+		leave()
+		local idle, working = 0, 0
+		for i = 1, #recorder.all do
+			local id = recorder.all[i]
+			if factoryDef[recorder.def[id]] and not plans[id] then
+				idle, working = idle + (recorder.build[id] == 254 and 1 or 0), working + (recorder.build[id] == 255 and 1 or 0)
+			end
+		end
+		say('factories: idle', idle, 'at work', working)
+		-- A factory with a long build list: a lab, not a building that only counts as a factory.
+		local waiting = find(recorder.all, function(id)
+			local def = recorder.def[id]
+			return factoryDef[def] and recorder.build[id] == 254 and not plans[id] and #UnitDefs[def].buildOptions > 5
+		end)
+		if waiting then
+			say('idle factory', nameOf(waiting))
+			lookAt(waiting, 600)
+		end
+	end,
+	function() save('factory_idle_1_live.png') enter() end,
+	function()
+		save('factory_idle_2_rewind.png')
+		leave()
+		-- The newest wreck that came 20 seconds ago or more and still lies there.
+		local events, first = features.events, range()
+		for event = features.count, 1, -1 do
+			local at = (event - 1) * 12
+			local frame = events[at + 1]
+			if events[at + 3] == 1 and features.madeAt[events[at + 2]] == event and frame < Spring.GetGameFrame() - 600 and frame > first + 60 then
+				probe.wreckFrame = frame
+				say('wreck', FeatureDefs[events[at + 4]].name, 'made at frame', frame, 'up direction', events[at + 10], events[at + 11], events[at + 12])
+				look(500, events[at + 5], events[at + 6], events[at + 7])
+				break
+			end
+		end
+	end,
+	function()
+		save('wreck_1_live.png')
+		enter()
+		if probe.wreckFrame then
+			seekTo(probe.wreckFrame - 45)
+		end
+	end,
+	function()
+		save('wreck_2_before_it_came.png')
+		if probe.wreckFrame then
+			seekTo(probe.wreckFrame + 45)
+		end
+	end,
+	function()
+		save('wreck_3_after_it_came.png')
+		-- The bar under the mouse: a press in the middle of the track goes to the middle of the history.
+		local track = currentLayout().track
+		local x, y = (track[1] + track[3]) / 2, (track[2] + track[4]) / 2
+		local first, head = range()
+		local above, taken = widget:IsAbove(x, y), widget:MousePress(x, y, 1)
+		say('mouse: over the track', tostring(above), 'press taken', tostring(taken), 'playhead', timeline.playhead, 'middle of the history', (first + head) / 2)
+		widget:MouseMove(track[1] + (track[3] - track[1]) / 4, y)
+		say('mouse: dragged to a quarter', timeline.playhead, 'a quarter of the history', first + (head - first) / 4)
+		widget:MouseRelease(x, y, 1)
+		local play = currentLayout().play
+		widget:MousePress((play[1] + play[3]) / 2, (play[2] + play[4]) / 2, 1)
+		say('mouse: playing after a press on play', tostring(timeline.playing))
+		say('mouse: a press beside the bar is taken', tostring(widget:MousePress(5, 5, 1)))
+		local live = currentLayout().live
+		widget:MousePress((live[1] + live[3]) / 2, (live[2] + live[4]) / 2, 1)
+		say('mouse: rewinding after a press on live', tostring(timeline.rewinding))
+	end,
 }
 
 function widget:DrawScreenPost()
@@ -286,10 +455,22 @@ function widget:DrawScreenPost()
 			probe.phase, probe.step, probe.settle = PROBE.pictures and stage and 'pictures' or 'quit', 1, 0
 		end
 	elseif probe.phase == 'pictures' then
+		-- The camera glides to a new place: a picture waits until it stands still.
+		local x, y, z = Spring.GetCameraPosition()
+		local dx, dy, dz = Spring.GetCameraDirection()
+		local at = probe.camera or { x, y, z, dx, dy, dz }
+		local moved = math.abs(x - at[1]) + math.abs(y - at[2]) + math.abs(z - at[3]) + 1000 * (math.abs(dx - at[4]) + math.abs(dy - at[5]) + math.abs(dz - at[6]))
+		at[1], at[2], at[3], at[4], at[5], at[6] = x, y, z, dx, dy, dz
+		probe.camera, probe.still = at, moved < 0.01 and (probe.still or 0) + 1 or 0
+		probe.waited = (probe.waited or 0) + 1
 		if probe.settle > 0 then
 			probe.settle = probe.settle - 1
 			return
 		end
+		if probe.still < 20 and probe.waited < 900 then
+			return
+		end
+		probe.waited = 0
 		local run = STEPS[probe.step]
 		if not run then
 			probe.phase = 'quit'

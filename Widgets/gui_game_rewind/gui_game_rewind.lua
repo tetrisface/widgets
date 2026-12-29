@@ -66,6 +66,8 @@ local myAllyTeam, fullView = nil, false
 local mobileDef, heightDef, ignoredDef = {}, {}, {}
 local unfoldingDef = {} -- types whose script gives them another pose when they start to work
 local factoryDef = {} -- of those, the factories: they open while they build
+local workDef = {} -- of those, the types that stand: a recorded one has that pose only while it worked
+local walkDef = {} -- types that move on the ground: their top speed in elmos per frame
 local builtAt = {} -- per factory in sight: the last frame it was seen building
 local treeDef = {} -- feature types the game draws as trees
 local plateDef = {} -- unit types with a dark plate on the ground under them: its size and its place in the game's plate picture
@@ -110,6 +112,25 @@ local function readView()
 	return changed
 end
 
+-- Whether a unit is at work, nil for one out of sight. The engine sets a unit active when it takes off
+-- or is switched on; that starts the script which unfolds it. A factory is at work while it builds,
+-- and stays open between two units of its queue.
+local function atWork(unitID, unitDefID)
+	local active = Spring.GetUnitIsActive(unitID)
+	if active == nil or not factoryDef[unitDefID or spGetUnitDefID(unitID)] then
+		return active
+	end
+	-- What a factory builds is told for allied units only.
+	if not (fullView or Spring.IsUnitAllied(unitID)) then
+		return nil
+	end
+	local frame = Spring.GetGameFrame()
+	if Spring.GetUnitIsBuilding(unitID) then
+		builtAt[unitID] = frame
+	end
+	return frame - (builtAt[unitID] or -1000) <= 90
+end
+
 -- The game draws a dark plate on the ground under this live building. In a rewind the stage takes it
 -- out of the picture: the recorded buildings have plates of their own.
 local function addLivePlate(unitID, unitDefID)
@@ -136,6 +157,8 @@ local function addUnit(unitID, unitDefID, unitTeam)
 	recorder:unitAdded(unitID, unitDefID, unitTeam or spGetUnitTeam(unitID) or 0)
 	if unfoldingDef[unitDefID] then
 		poses:add(unitID, unitDefID)
+	elseif walkDef[unitDefID] then
+		poses:addWalker(unitID, unitDefID)
 	end
 	if timeline.rewinding then
 		addLivePlate(unitID, unitDefID)
@@ -302,6 +325,7 @@ end
 
 function widget:GameFrame(n)
 	recorder:frame(n)
+	poses:frame()
 	if n % CHECK_FRAMES == 0 then
 		checkHidden()
 		poses:check(n)
@@ -326,19 +350,21 @@ local function range()
 	return first, max(first, last - recorder.interval - 1)
 end
 
--- A tree, a rock or a wreck of the live game.
+-- A tree, a rock or a wreck of the live game: its type, its place, its heading, its team and its up
+-- direction. A wreck lies as the slope under it does.
 local function readFeature(featureID)
 	local x, y, z = Spring.GetFeaturePosition(featureID)
 	if x then
-		return Spring.GetFeatureDefID(featureID), x, y, z, Spring.GetFeatureHeading(featureID) * math.pi / 32768, Spring.GetFeatureTeam(featureID)
+		local _, _, _, _, _, _, upX, upY, upZ = Spring.GetFeatureDirection(featureID)
+		return Spring.GetFeatureDefID(featureID), x, y, z, Spring.GetFeatureHeading(featureID) * math.pi / 32768, Spring.GetFeatureTeam(featureID), upX, upY, upZ
 	end
 end
 
 -- The game draws a tree at 0.9 to 1.1 of its size, by its ID (TREE_RANDOMIZATION in
 -- modelmaterials_gl4/templates/cus_gl4.vert.glsl).
-local function putFeature(featureID, featureDefID, x, y, z, heading, team)
+local function putFeature(featureID, featureDefID, x, y, z, heading, team, upX, upY, upZ)
 	local size = treeDef[featureDefID] and 0.9 + 0.2 * (featureID % 65536 * 0.01 % 1) or 1
-	stage:feature(featureID, featureDefID, x, y, z, heading, size, team)
+	stage:feature(featureID, featureDefID, x, y, z, heading, size, team, upX, upY, upZ)
 end
 
 -- The game draws a dark plate on the ground under this live wreck. The stage takes it out of the
@@ -346,8 +372,8 @@ end
 local function addLiveFeaturePlate(featureID)
 	local plate = featurePlateDef[Spring.GetFeatureDefID(featureID) or false]
 	if plate then
-		local _, x, y, z, heading = readFeature(featureID)
-		stage:livePlate(-1 - featureID, x, y, z, heading, plate[1], plate[2])
+		local _, x, y, z, heading, _, upX, _, upZ = readFeature(featureID)
+		stage:livePlate(-1 - featureID, x, y, z, heading, plate[1], plate[2], upX, upZ)
 	end
 end
 
@@ -559,9 +585,14 @@ widget.DrawWorldPreUnit = whileRewinding(function()
 	stage:copyWorld()
 end)
 
-widget.DrawOpaqueUnitsLua = whileRewinding(function(_, deferredPass, drawReflection, drawRefraction)
-	if not (deferredPass or drawReflection or drawRefraction) then
-		stage:restoreWorld()
+widget.DrawUnitsPostDeferred = whileRewinding(function()
+	stage:copyWorldLate()
+end)
+
+-- The engine calls this after its units, its features and the models of its shots are in the
+-- picture, once for what is under the water and once for what is over it.
+widget.DrawAlphaUnitsLua = whileRewinding(function(_, drawReflection, drawRefraction)
+	if not (drawReflection or drawRefraction) and stage:restoreWorld() then
 		stage:drawUnits(timeline.playhead)
 	end
 end)
@@ -576,7 +607,9 @@ widget.DrawScreenEffects = whileRewinding(function()
 	-- The game's sharpening widget says how much it sharpens; it is not there when the player has it off.
 	local sharpening = WG.cas
 	stage:restoreScene(sharpening and sharpening.getSharpness and sharpening.getSharpness() or nil)
-	stage:drawEffects(timeline.playhead)
+	-- The bars are there when the game's are, at the size the player gave those.
+	local shown = WG.healthbars
+	stage:drawEffects(timeline.playhead, shown and shown.getScale and shown.getScale(), shown and shown.getVariableSizes and shown.getVariableSizes())
 	-- The blur behind the panels uses a shared copy of the screen: it has to be made again.
 	local copies = WG.screencopymanager
 	if copies and copies.InvalidateScreenCopy then
@@ -726,7 +759,9 @@ function widget:Initialize()
 		ignoredDef[unitDefID] = params.not_drawn and true or nil
 		-- A factory opens when it builds: most factories of a game do most of the time.
 		factoryDef[unitDefID] = unitDef.isFactory or nil
-		unfoldingDef[unitDefID] = unitDef.canFly or unitDef.isFactory or (unitDef.isImmobile and (unitDef.activateWhenBuilt or unitDef.onOffable))
+		workDef[unitDefID] = unitDef.isFactory or (unitDef.isImmobile and (unitDef.activateWhenBuilt or unitDef.onOffable)) or nil
+		unfoldingDef[unitDefID] = unitDef.canFly or workDef[unitDefID]
+		walkDef[unitDefID] = not (unitDef.isImmobile or unitDef.canFly) and (unitDef.speed or 0) > 0 and unitDef.speed / Game.gameSpeed or nil
 		local rect = params.buildinggrounddecaltype and plates['unittextures/' .. params.buildinggrounddecaltype:lower()]
 		local width, length = tonumber(params.buildinggrounddecalsizex), tonumber(params.buildinggrounddecalsizey)
 		local used = params.usebuildinggrounddecal
@@ -824,6 +859,19 @@ function widget:Initialize()
 					return maxHealth > 0 and health / maxHealth or 1, build
 				end
 			end,
+			active = function(unitID, unitDefID)
+				if workDef[unitDefID] and not plans[unitID] then
+					return atWork(unitID, unitDefID)
+				end
+			end,
+			-- How a unit that moves leans: a tank on a slope, a plane in a turn.
+			lean = function(unitID)
+				if plans[unitID] then
+					return 0, 0
+				end
+				local _, _, _, _, _, _, upX, _, upZ = Spring.GetUnitDirection(unitID)
+				return upX or 0, upZ or 0
+			end,
 		},
 		defs = {
 			mobile = function(unitDefID) return mobileDef[unitDefID] end,
@@ -832,21 +880,22 @@ function widget:Initialize()
 			flight = Ballistics.flight,
 		},
 	})
-	-- The engine sets a unit active when it takes off or starts to work; that starts the script which
-	-- unfolds it.
 	poses = Poses.new({
-		active = function(unitID)
-			local active = Spring.GetUnitIsActive(unitID)
-			if active ~= nil and factoryDef[spGetUnitDefID(unitID)] then
-				-- A factory stays open between two units of its queue.
-				local frame = Spring.GetGameFrame()
-				if Spring.GetUnitIsBuilding(unitID) then
-					builtAt[unitID] = frame
-				end
-				return frame - (builtAt[unitID] or -1000) <= 90
-			end
-			return active
+		active = function(unitID) return atWork(unitID) end,
+		speed = function(unitID)
+			local _, _, _, speed = Spring.GetUnitVelocity(unitID)
+			return speed
 		end,
+		-- A unit that aims has its body turned, one in a transport does not walk.
+		calm = function(unitID)
+			for number = 1, 3 do
+				if (Spring.GetUnitWeaponTarget(unitID, number) or 0) ~= 0 then
+					return false
+				end
+			end
+			return not Spring.GetUnitTransporter(unitID)
+		end,
+		walks = function(unitDefID) return walkDef[unitDefID] end,
 		pieceCount = function(unitID) return #Spring.GetUnitPieceList(unitID) end,
 		matrix = Spring.GetUnitPieceMatrix,
 	})
@@ -919,15 +968,43 @@ function widget:Initialize()
 			end,
 		}
 	end
+	-- The game's bars over units (gui_healthbars_gl4.lua): its own geometry and fragment shader, with
+	-- the settings and the sizes that widget gives them.
+	local bars
+	local loaded, barGeometry = pcall(VFS.LoadFile, 'LuaUI/Shaders/HealthbarsGL4.geom.glsl')
+	local alsoLoaded, barFragment = pcall(VFS.LoadFile, 'LuaUI/Shaders/HealthbarsGL4.frag.glsl')
+	if loaded and alsoLoaded and type(barGeometry) == 'string' and type(barFragment) == 'string' then
+		local height = WG.healthbars and WG.healthbars.getHeight and WG.healthbars.getHeight() or 0.9
+		local corner = 0.06 + height / 9
+		bars = {
+			geometry = barGeometry, fragment = barFragment, texture = 'LuaUI/Images/healtbars_exo4.tga',
+			defines = table.concat({
+				'#define HEIGHTOFFSET 3', '#define MAXVERTICES 40', '#define CLIPTOLERANCE 1.2', '#define BARWIDTH 2.56', '#define BARHEIGHT ' .. height,
+				'#define BGBOTTOMCOLOR vec4(0.25, 0.25, 0.25, 0.8)', '#define BGTOPCOLOR vec4(0.1, 0.1, 0.1, 0.8)', '#define BARSCALE 4.0',
+				'#define PERCENT_VISIBILITY_MAX 0.99', '#define TIMER_VISIBILITY_MIN 0.0', '#define BARROWSTEP 1.15', '#define BOTTOMDARKENFACTOR 0.5',
+				'#define BARFADESTART 3200', '#define BARFADEEND 3800', '#define ATLASSTEP 0.0625', '#define MINALPHA 0.2',
+				'#define BARCORNER ' .. corner, '#define SMALLERCORNER ' .. corner * 0.6, '',
+			}, '\n'),
+			scale = function(unitDefID)
+				local unitDef = UnitDefs[unitDefID]
+				local radius = Spring.GetUnitDefDimensions(unitDefID).radius
+				return math.min(1.45, max(0.85, radius / 150 + math.min(0.6, unitDef.power / 4000))) + math.min(0.6, unitDef.health / 22000)
+			end,
+		}
+	end
 	local made, result = pcall(Stage.new, {
-		weapon = weapon, arc = Ballistics.arc, poses = poses, look = look,
+		weapon = weapon, arc = Ballistics.arc, poses = poses, look = look, bars = bars,
 		plate = function(unitDefID) return plateDef[unitDefID] end, plateTexture = plates.atlasimage,
 		featurePlate = function(featureDefID) return featurePlateDef[featureDefID] end, featurePlateTexture = featurePlates,
 	})
 	if made then
 		stage = result
 		view = View.new(history, codec, stage)
-		features = Features.new({ read = readFeature, put = putFeature, take = function(featureID) stage:featureGone(featureID) end })
+		features = Features.new({
+			read = readFeature, put = putFeature,
+			take = function(featureID) stage:featureGone(featureID) end,
+			settled = function(x, y, z) return y >= Spring.GetGroundHeight(x, z) - 8 end,
+		})
 	else
 		Spring.Echo('Game Rewind: recording only, the rewind cannot be drawn: ' .. tostring(result))
 	end

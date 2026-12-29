@@ -23,6 +23,7 @@ Recorder.DEFAULTS = {
 	maxSampleFrames = 120,
 	tolerance = 3, -- elmos off the predicted line before a segment is written
 	turnTolerance = 1250, -- the same for the heading, in engine units (0.12 rad)
+	leanTolerance = 0.12, -- the same for the up direction: a unit on a new slope, a plane that banks
 	maxMoveFrames = 150, -- a longer segment is cut, so a seek needs no record from far back
 	healthPerFrame = 60, -- units read after a hit
 	buildFrames = 15, -- between two reads of a unit under construction
@@ -39,7 +40,11 @@ Recorder.SPAWN, Recorder.DIED, Recorder.LEFT = 1, 2, 3
 local SPAWN, DIED, LEFT = Recorder.SPAWN, Recorder.DIED, Recorder.LEFT
 local STILL = 0.5 -- elmos: a unit that moved less stands
 local STILL_TURN = 180 -- engine heading units, 1 degree
+local STILL_LEAN = 0.03 -- of the up direction, 2 degrees
 local FULL = 255
+-- Construction is 0 to 253 while it lasts. A built unit is 255, or 254 while it is not at work
+-- and has another pose for its work.
+local BUILDING, IDLE = 253, 254
 
 -- The turn from heading `from` to heading `to`, the short way round.
 local function turn(to, from)
@@ -52,6 +57,13 @@ local function level(fraction)
 		return 0
 	end
 	return max(1, min(FULL, floor(fraction * FULL + 0.5)))
+end
+
+local function built(progress, active)
+	if progress >= 1 then
+		return active == false and IDLE or FULL
+	end
+	return max(0, min(BUILDING, floor(progress * BUILDING + 0.5)))
 end
 
 local function add(list, index, id)
@@ -71,7 +83,9 @@ local function remove(list, index, id)
 end
 
 --- @param options table { history, codec, engine, defs, config, frame }
----   engine: position(id) -> x, y, z; heading(id) -> engine heading; health(id) -> fraction, build
+---   engine: position(id) -> x, y, z; heading(id) -> engine heading; health(id) -> fraction, build;
+---     active(id, defID) -> whether a unit with another pose for its work is at work, nil for any other unit;
+---     lean(id) -> x and z of the unit's up direction: 0, 0 for a unit that stands upright
 ---   defs: mobile(defID) -> boolean; height(defID) -> elmos; weapon(weaponDefID) -> Ballistics profile;
 ---     flight(profile, distance, drop) -> frames
 ---   frame: the game frame now
@@ -95,8 +109,9 @@ function Recorder.new(options)
 		interval = config.sampleFrames,
 		-- per unit ID
 		def = {}, team = {}, hp = {}, build = {},
-		kx = {}, ky = {}, kz = {}, kh = {}, kf = {},
-		px = {}, py = {}, pz = {}, ph = {}, pf = {},
+		kx = {}, ky = {}, kz = {}, kh = {}, kf = {}, klx = {}, klz = {},
+		walked = {}, -- elmos walked up to K: the steps of a walking unit go by it
+		px = {}, py = {}, pz = {}, ph = {}, pf = {}, plx = {}, plz = {},
 		vx = {}, vy = {}, vz = {}, vh = {},
 		-- units in sight, those that can move, those under construction
 		all = {}, allIndex = {},
@@ -115,20 +130,23 @@ function Recorder.new(options)
 end
 
 -- Writes the segment from K to this pose and makes the pose the new K.
-local function move(self, id, x, y, z, heading, frame)
+local function move(self, id, x, y, z, heading, frame, leanX, leanZ)
 	local from = self.kf[id]
 	if frame > from then
 		local codec = self.codec
-		self.history:seg(from, id, frame - from, codec.x(x), codec.y(y), codec.z(z), codec.heading(heading))
+		self.history:seg(from, id, frame - from, codec.x(x), codec.y(y), codec.z(z), codec.heading(heading), codec.lean(leanX, leanZ))
 		self.counts.seg = self.counts.seg + 1
+		local dx, dz = x - self.kx[id], z - self.kz[id]
+		self.walked[id] = self.walked[id] + sqrt(dx * dx + dz * dz)
 	end
 	self.kx[id], self.ky[id], self.kz[id], self.kh[id], self.kf[id] = x, y, z, heading, frame
+	self.klx[id], self.klz[id] = leanX, leanZ
 end
 
 -- Ends the open move of a unit at its newest sample.
 local function commit(self, id)
 	if self.pf[id] > self.kf[id] then
-		move(self, id, self.px[id], self.py[id], self.pz[id], self.ph[id], self.pf[id])
+		move(self, id, self.px[id], self.py[id], self.pz[id], self.ph[id], self.pf[id], self.plx[id], self.plz[id])
 	end
 end
 
@@ -138,6 +156,7 @@ local function sample(self, id, n)
 		return
 	end
 	local heading = self.engine.heading(id) or self.ph[id]
+	local leanX, leanZ = self.engine.lean(id)
 	local config = self.config
 	self.counts.sample = self.counts.sample + 1
 	local open = self.pf[id] > self.kf[id]
@@ -147,9 +166,11 @@ local function sample(self, id, n)
 		local ey = y - (self.ky[id] + self.vy[id] * dt)
 		local ez = z - (self.kz[id] + self.vz[id] * dt)
 		local eh = turn(heading, self.kh[id] + self.vh[id] * dt)
-		local onLine = ex * ex + ey * ey + ez * ez <= config.tolerance * config.tolerance and abs(eh) <= config.turnTolerance
+		local leaned = abs(leanX - self.klx[id]) + abs(leanZ - self.klz[id])
+		local onLine = ex * ex + ey * ey + ez * ez <= config.tolerance * config.tolerance and abs(eh) <= config.turnTolerance and leaned <= config.leanTolerance
 		if onLine and dt < config.maxMoveFrames then
 			self.px[id], self.py[id], self.pz[id], self.ph[id], self.pf[id] = x, y, z, heading, n
+			self.plx[id], self.plz[id] = leanX, leanZ
 			return
 		end
 		commit(self, id)
@@ -163,7 +184,8 @@ local function sample(self, id, n)
 		end
 		local dx, dy, dz = x - self.kx[id], y - self.ky[id], z - self.kz[id]
 		local dh = turn(heading, self.kh[id])
-		if dx * dx + dy * dy + dz * dz < STILL * STILL and abs(dh) < STILL_TURN then
+		local leaned = abs(leanX - self.klx[id]) + abs(leanZ - self.klz[id])
+		if dx * dx + dy * dy + dz * dz < STILL * STILL and abs(dh) < STILL_TURN and leaned < STILL_LEAN then
 			self.kf[id], self.pf[id] = n, n
 			self.vx[id], self.vy[id], self.vz[id], self.vh[id] = 0, 0, 0, 0
 			return
@@ -171,6 +193,7 @@ local function sample(self, id, n)
 		self.vx[id], self.vy[id], self.vz[id], self.vh[id] = dx / dt, dy / dt, dz / dt, dh / dt
 	end
 	self.px[id], self.py[id], self.pz[id], self.ph[id], self.pf[id] = x, y, z, heading, n
+	self.plx[id], self.plz[id] = leanX, leanZ
 	if self.eager then
 		-- The move ends at this sample, so the history is one sample behind the game at most.
 		commit(self, id)
@@ -182,14 +205,14 @@ local function readHealth(self, id)
 	if not fraction then
 		return
 	end
-	local hp, built = level(fraction), level(build or 1)
-	if hp == self.hp[id] and built == self.build[id] then
+	local hp, state = level(fraction), built(build or 1, self.engine.active(id, self.def[id]))
+	if hp == self.hp[id] and state == self.build[id] then
 		return
 	end
-	self.hp[id], self.build[id] = hp, built
-	self.history:hp(self.now, id, hp + built * 256)
+	self.hp[id], self.build[id] = hp, state
+	self.history:hp(self.now, id, hp + state * 256)
 	self.counts.hp = self.counts.hp + 1
-	if built >= FULL then
+	if state >= IDLE then
 		remove(self.nano, self.nanoIndex, id)
 	end
 end
@@ -252,7 +275,7 @@ local function roll(self, n)
 	local all = self.all
 	for i = 1, #all do
 		local id = all[i]
-		history:key(id, self.def[id], self.team[id], codec.x(self.kx[id]), codec.y(self.ky[id]), codec.z(self.kz[id]), codec.heading(self.kh[id]), self.hp[id] + self.build[id] * 256)
+		history:key(id, self.def[id], self.team[id], codec.x(self.kx[id]), codec.y(self.ky[id]), codec.z(self.kz[id]), codec.heading(self.kh[id]), self.hp[id] + self.build[id] * 256, codec.lean(self.klx[id], self.klz[id]), codec.walked(self.walked[id]))
 	end
 	self.slot = floor(n / history.chunkFrames)
 end
@@ -297,21 +320,27 @@ function Recorder:unitAdded(id, defID, team)
 	end
 	local heading = self.engine.heading(id) or 0
 	local fraction, build = self.engine.health(id)
-	local hp, built = level(fraction or 1), level(build or 1)
+	local hp, state = level(fraction or 1), built(build or 1, self.engine.active(id, defID))
 	local n = self.now
-	self.def[id], self.team[id], self.hp[id], self.build[id] = defID, team, hp, built
+	local mobile = self.defs.mobile(defID)
+	local leanX, leanZ = 0, 0 -- a building stands upright
+	if mobile then
+		leanX, leanZ = self.engine.lean(id)
+	end
+	self.def[id], self.team[id], self.hp[id], self.build[id] = defID, team, hp, state
 	self.kx[id], self.ky[id], self.kz[id], self.kh[id], self.kf[id] = x, y, z, heading, n
 	self.px[id], self.py[id], self.pz[id], self.ph[id], self.pf[id] = x, y, z, heading, n
+	self.klx[id], self.klz[id], self.plx[id], self.plz[id], self.walked[id] = leanX, leanZ, leanX, leanZ, 0
 	self.vx[id], self.vy[id], self.vz[id], self.vh[id] = 0, 0, 0, 0
 	add(self.all, self.allIndex, id)
-	if self.defs.mobile(defID) then
+	if mobile then
 		add(self.mobile, self.mobileIndex, id)
 	end
-	if built < FULL then
+	if state < IDLE then
 		add(self.nano, self.nanoIndex, id)
 	end
 	local codec = self.codec
-	self.history:life(n, id, SPAWN, defID, team, codec.x(x), codec.y(y), codec.z(z), codec.heading(heading), hp + built * 256)
+	self.history:life(n, id, SPAWN, defID, team, codec.x(x), codec.y(y), codec.z(z), codec.heading(heading), hp + state * 256, codec.lean(leanX, leanZ))
 	self.counts.life = self.counts.life + 1
 	return true
 end
@@ -330,11 +359,11 @@ function Recorder:unitRemoved(id, died)
 			local heading = self.engine.heading(id) or self.kh[id]
 			local dx, dy, dz = x - self.kx[id], y - self.ky[id], z - self.kz[id]
 			if dx * dx + dy * dy + dz * dz >= STILL * STILL or abs(turn(heading, self.kh[id])) >= STILL_TURN then
-				move(self, id, x, y, z, heading, n)
+				move(self, id, x, y, z, heading, n, self.engine.lean(id))
 			end
 		end
 	end
-	self.history:life(n, id, died and DIED or LEFT, 0, 0, 0, 0, 0, 0, 0)
+	self.history:life(n, id, died and DIED or LEFT, 0, 0, 0, 0, 0, 0, 0, 0)
 	self.counts.life = self.counts.life + 1
 	remove(self.all, self.allIndex, id)
 	remove(self.mobile, self.mobileIndex, id)
@@ -342,6 +371,7 @@ function Recorder:unitRemoved(id, died)
 	self.def[id], self.team[id], self.hp[id], self.build[id], self.dirty[id] = nil, nil, nil, nil, nil
 	self.kx[id], self.ky[id], self.kz[id], self.kh[id], self.kf[id] = nil, nil, nil, nil, nil
 	self.px[id], self.py[id], self.pz[id], self.ph[id], self.pf[id] = nil, nil, nil, nil, nil
+	self.klx[id], self.klz[id], self.plx[id], self.plz[id], self.walked[id] = nil, nil, nil, nil, nil
 	self.vx[id], self.vy[id], self.vz[id], self.vh[id] = nil, nil, nil, nil
 	self.shotFrame[id], self.shotWeapon[id] = nil, nil
 	self.orderX[id], self.orderY[id], self.orderZ[id] = nil, nil, nil

@@ -34,6 +34,15 @@ function Codec.new(mapX, mapZ, minY, maxY)
 		y = function(value) return quantise(value, lowY, scaleY) end,
 		--- @param value number engine heading, -32768 to 32767, 0 faces +z
 		heading = function(value) return quantise(value, -32768, 1) end,
+		--- How a unit leans: x and z of its up direction, -1 to 1 each, in one number.
+		lean = function(x, z)
+			x, z = floor(x * 127 + 127.5), floor(z * 127 + 127.5)
+			return (x < 0 and 0 or x > 254 and 254 or x) * 256 + (z < 0 and 0 or z > 254 and 254 or z)
+		end,
+		unLean = function(whole) return (floor(whole / 256) - 127) / 127, (whole % 256 - 127) / 127 end,
+		--- Elmos a unit has walked, in eighths; the count starts again after 8192 elmos.
+		walked = function(elmos) return floor(elmos * 8) % 65536 end,
+		unWalked = function(whole) return whole / 8 end,
 		unX = function(whole) return whole / scaleX - MARGIN end,
 		unZ = function(whole) return whole / scaleZ - MARGIN end,
 		unY = function(whole) return whole / scaleY + lowY end,

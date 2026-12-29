@@ -12,8 +12,12 @@
 --   decals, sky, lava,     copyWorld        (DrawWorldPreUnit): the dark plates the game draws under
 --   ground plates                           live buildings and wrecks are painted over with the
 --                                           bare ground
---   live units, trees,     restoreWorld     (DrawOpaqueUnitsLua): all of them are gone again; the
---   rocks, wrecks          drawUnits        recorded units, trees, rocks and wrecks are drawn, on
+--   planned buildings,     copyWorldLate    (DrawUnitsPostDeferred): the picture with all that the
+--   grass                                   game's widgets drew on the ground
+--   live units, trees, rocks, wrecks, missiles, debris
+--                          restoreWorld     (the first DrawAlphaUnitsLua): all of them are gone
+--                          drawUnits        again, and the planned buildings of the live game; the
+--                                           recorded units, trees, rocks and wrecks are drawn, on
 --                                           ground plates of their own
 --   water
 --                          copyScene        (DrawWorldPreParticles)
@@ -32,9 +36,11 @@
 local Stage = {}
 Stage.__index = Stage
 
-local min, max, huge = math.min, math.max, math.huge
+local min, max, floor, huge = math.min, math.max, math.floor, math.huge
 
 local GL_DEPTH_COMPONENT32 = 0x81A7
+local DEPTH_COPY = { [2] = true, [4] = true, [7] = true } -- which of the screen copies hold depth
+local SHAPE_BIT = 64 -- the stencil bit the game sets where it draws the shape of a planned building
 -- The view hands over shots up to View.FLASH_FRAMES after their impact and orders up to
 -- View.ORDER_FRAMES after they were given: nothing here may last longer than that.
 local SHOT_FADE = 12 -- frames the line of a shot stays after its impact
@@ -63,7 +69,7 @@ local ORDER_COLOUR = {
 	{ 0.8, 0.8, 0.4 }, -- load, unload
 }
 
-local STEP = 32 -- values per instance
+local STEP = 36 -- values per instance
 local INSTANCE_DATA = 11
 local LAYOUT = {
 	{ id = 6, name = 'poseA', size = 4 },
@@ -74,6 +80,7 @@ local LAYOUT = {
 	{ id = INSTANCE_DATA, name = 'instData', type = GL.UNSIGNED_INT, size = 4 }, -- filled by the engine
 	{ id = 12, name = 'plateRect', size = 4 },
 	{ id = 13, name = 'plate', size = 4 },
+	{ id = 14, name = 'more', size = 4 },
 }
 
 -- A ground plate of the live game: where it lies and how large it is.
@@ -157,6 +164,25 @@ void main() {
 local ICON_RULE = [[
 uniform vec4 iconRule; // camera distance to the ground, distance where icons are full, where they vanish, half an icon in pixels
 
+// The engine's model buffer leaves nine places for the values of an instance, so some hold two:
+// the size of the icon with the size of the bars, and the height the type claims with the height of
+// its model.
+float iconOf(float both) {
+	return floor(both) / 1024.0;
+}
+
+float barOf(float both) {
+	return fract(both) * 8.0;
+}
+
+float heightOf(float both) {
+	return floor(both);
+}
+
+float topOf(float both) {
+	return fract(both) * 2048.0;
+}
+
 bool hasIcon(float size) {
 	return size > 0.0 && iconRule.x / size >= iconRule.z;
 }
@@ -164,6 +190,25 @@ bool hasIcon(float size) {
 bool isOnlyIcon(vec4 centre, float size, float radius, float built) {
 	float radiusPixels = radius * cameraProj[0][0] / centre.w * viewGeometry.x * 0.5;
 	return built > 0.995 && hasIcon(size) && iconRule.x / size > iconRule.y && radiusPixels < iconRule.w * size * 0.9;
+}
+]]
+
+-- The three directions of an object that leans: its heading, turned the short way from straight up
+-- to its up direction, as the engine does it (CSolidObject::UpdateDirVectors).
+local LEAN = [[
+// x and z of an up direction, from the one number that holds both.
+vec2 leanOf(float both) {
+	return vec2(floor(both / 4096.0), mod(both, 4096.0)) / 4095.0 * 2.0 - 1.0;
+}
+
+mat3 leaned(mat3 facing, vec2 over) { // x and z of the up direction
+	float off = dot(over, over);
+	if (off < 0.000001) {
+		return facing;
+	}
+	vec3 up = vec3(over.x, sqrt(max(1.0 - off, 0.0)), over.y);
+	vec3 front = facing[2] - dot(facing[2], up) * (up + vec3(0.0, 1.0, 0.0)) / (1.0 + up.y);
+	return mat3(cross(up, front), up, front);
 }
 ]]
 
@@ -185,10 +230,11 @@ layout (location = 5) in uvec2 bonesInfo;
 
 layout (location = 6) in vec4 poseA; // x, y, z, heading in radians
 layout (location = 7) in vec4 poseB;
-layout (location = 8) in vec4 frames; // frame of pose A, frame of pose B, size of the icon (0: none), radius of the unit; of a feature: 0, 0, 0, its size
-layout (location = 9) in vec4 params; // team + 256 * pose, health, build progress, height of the unit
+layout (location = 8) in vec4 frames; // frame of pose A, frame of pose B, size of the icon (0: none) with the size of the bars, radius of the unit; of a feature: 0, 0, 0, its size
+layout (location = 9) in vec4 params; // team, health, build progress, height of the unit with the height of its model
 layout (location = 11) in uvec4 instData;
 layout (location = 13) in vec4 plate; // w: a tenth of the ID of the unit or the feature
+layout (location = 14) in vec4 more; // y: the pose, as the number of its first piece, 0: the pose of the model file, below 0: the first frame of a walk; z: elmos walked before pose A; x and w: how it leans at pose A and at pose B
 
 uniform float playhead;
 uniform float wind; // 1: the model moves in the wind, as a tree
@@ -201,6 +247,7 @@ uniform float wind; // 1: the model moves in the wind, as a tree
 
 //__ENGINEUNIFORMBUFFERDEFS__
 //__ICONRULE__
+//__LEAN__
 
 #if USEQUATERNIONS == 0
 	layout(std140, binding = 0) buffer MatrixBuffer {
@@ -265,9 +312,10 @@ void main() {
 	float t = clamp((playhead - frames.x) / max(frames.y - frames.x, 0.0001), 0.0, 1.0);
 	vec3 place = mix(poseA.xyz, poseB.xyz, t);
 	float turn = mod(poseB.w - poseA.w + 3.14159265, 6.2831853) - 3.14159265;
-	mat3 facing = rotation3dY(poseA.w + turn * t);
+	// A tank on a slope, a plane in a turn, a wreck on a hillside: it leans as the game had it.
+	mat3 facing = leaned(rotation3dY(poseA.w + turn * t), mix(leanOf(more.x), leanOf(more.w), t));
 
-	if (isOnlyIcon(cameraViewProj * vec4(place, 1.0), frames.z, frames.w, params.z)) {
+	if (isOnlyIcon(cameraViewProj * vec4(place, 1.0), iconOf(frames.z), frames.w, params.z)) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		return;
 	}
@@ -289,6 +337,7 @@ void main() {
 		}
 		piecePos *= frames.w * left;
 	#endif
+	vec3 still = piecePos; // before the wind
 	if (wind > 0.5) {
 		sway(piecePos, id);
 	}
@@ -305,11 +354,29 @@ void main() {
 		vec3 localNormal = ApplyTransform(pieceTransform, vec4(normal, 0.0)).xyz;
 		vec3 localTangent = ApplyTransform(pieceTransform, vec4(T, 0.0)).xyz;
 	#endif
-	int teamAndPose = int(params.x + 0.5);
-	int pose = teamAndPose / 256; // the number of its first piece, 0: the pose of the model file
+	int team = int(params.x + 0.5);
+	int pose = int(abs(more.y) + 0.5);
+	bool walks = more.y < -0.5;
+	float stretch = distance(poseA.xz, poseB.xz);
+	// A unit that stands has the pose of its model file, also when its type has a walk.
+	if (walks && (playhead > frames.y || stretch <= 0.1 * max(frames.y - frames.x, 1.0))) {
+		pose = 0;
+	}
 	if (pose > 0) {
 		int row = (pose - 1 + int(pieceIndex)) * 3;
 		mat3x4 rows = mat3x4(poseRows[row], poseRows[row + 1], poseRows[row + 2]);
+		if (walks) {
+			// A walk: the piece before its first frame holds the frames of a cycle, the pieces of the
+			// model and the elmos a cycle carries the unit. The unit is as far into a cycle as its way
+			// says, so its feet do not slide, and each unit is at a step of its own.
+			vec4 cycle = poseRows[(pose - 2) * 3];
+			int count = int(cycle.x + 0.5);
+			float phase = fract((more.z + t * stretch) / cycle.z + id * 0.618) * cycle.x;
+			int width = int(cycle.y + 0.5) * 3;
+			int a = row + min(int(phase), count - 1) * width;
+			int b = row + (min(int(phase), count - 1) + 1) % count * width;
+			rows = mat3x4(mix(poseRows[a], poseRows[b], fract(phase)), mix(poseRows[a + 1], poseRows[b + 1], fract(phase)), mix(poseRows[a + 2], poseRows[b + 2], fract(phase)));
+		}
 		local = vec4(piecePos, 1.0) * rows;
 		localNormal = vec4(normal, 0.0) * rows;
 		localTangent = vec4(T, 0.0) * rows;
@@ -319,18 +386,20 @@ void main() {
 	#if defined(GAME_LOOK)
 		// As the game's vertex shader for units fills it (cus_gl4.vert.glsl), for a unit that is not
 		// cloaked, jammed or selected.
-		pieceVertexPosOrig = vec4(piecePos, local.y / max(params.w, 1.0));
+		pieceVertexPosOrig = vec4(still, local.y / max(topOf(params.w), 1.0));
 		worldVertexPos = vec4(world.xyz, 0.0);
 		worldTangent_VS = facing * localTangent;
 		worldNormal_VS = facing * localNormal;
 		uvCoords = vec4(uv.xy, id, 0.0);
-		teamCol = vec4(teamColor[teamAndPose % 256].rgb, 0.0);
+		// A feature of no team has no colour of its own.
+		teamCol = vec4(params.x < -0.5 ? vec3(0.0) : teamColor[team].rgb, 0.0);
 		shadowVertexPos = vec4((shadowView * world).xyz + vec3(0.5, 0.5, 0.0), params.z > 0.995 ? -1.0 : params.z);
 		aoterm_fogFactor_selfIllumMod_healthFraction = vec4(
 			(bitOptions & 8) != 0 ? clamp(fract(uv.x * 16384.0), 0.1, 1.0) : 1.0,
 			clamp((fogParams.y - length((cameraView * world).xyz)) * fogParams.w, 0.0, 1.0),
 			(bitOptions & 16) != 0 ? max(-0.2, sin(timeInfo.z * 2.0 + plate.w)) + 0.2 : 1.0,
-			params.y);
+			// A unit under construction is not damaged: its health goes with its progress.
+			params.z > 0.995 ? params.y : clamp(params.y / max(params.z, 0.004), 0.0, 1.0));
 		gl_Position = cameraViewProj * world;
 	#elif defined(SHADOW)
 		vUv = uv.xy;
@@ -343,8 +412,8 @@ void main() {
 	#else
 		vUv = uv.xy;
 		vNormal = facing * localNormal;
-		vTeam = teamColor[teamAndPose % 256].rgb;
-		vBuild = vec2(local.y / max(params.w, 8.0), params.z);
+		vTeam = params.x < -0.5 ? vec3(0.0) : teamColor[team].rgb;
+		vBuild = vec2(local.y / max(topOf(params.w), 8.0), params.z);
 		vFromLight = (shadowView * world).xyz + vec3(0.5, 0.5, 0.0);
 		gl_Position = cameraViewProj * world;
 	#endif
@@ -456,13 +525,13 @@ out float vValue;
 
 void main() {
 	bool building = params.z < 0.995;
-	if ((!building && params.y > 0.995) || hasIcon(frames.z)) {
+	if ((!building && params.y > 0.995) || hasIcon(iconOf(frames.z))) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		return;
 	}
 	float t = clamp((playhead - frames.x) / max(frames.y - frames.x, 0.0001), 0.0, 1.0);
 	vec3 place = mix(poseA.xyz, poseB.xyz, t);
-	vec4 centre = cameraViewProj * vec4(place + vec3(0.0, max(params.w, 8.0) * 1.25 + 6.0, 0.0), 1.0);
+	vec4 centre = cameraViewProj * vec4(place + vec3(0.0, max(heightOf(params.w), 8.0) * 1.25 + 6.0, 0.0), 1.0);
 	// 44 by 5 pixels at any distance
 	centre.xy += corner * vec2(22.0, 2.5) / viewGeometry.xy * 2.0 * centre.w;
 	gl_Position = centre;
@@ -485,6 +554,71 @@ void main() {
 		fragColor = vFill;
 	} else {
 		fragColor = vec4(0.08, 0.08, 0.08, 0.7);
+	}
+}
+]]
+
+-- The bars as the game draws them (gui_healthbars_gl4.lua): this vertex shader tells the game's own
+-- geometry shader where a bar is, what it shows and how much of it is there.
+local GAME_BAR_VS = [[
+#version 420
+#extension GL_ARB_uniform_buffer_object : require
+#extension GL_ARB_shading_language_420pack: require
+#line 31000
+
+layout (location = 6) in vec4 poseA;
+layout (location = 7) in vec4 poseB;
+layout (location = 8) in vec4 frames;
+layout (location = 9) in vec4 params; // team, health, build progress, height of the unit
+
+uniform float playhead;
+uniform vec3 bar; // 0: health, 1: construction; the player's bar size; 1 when the size goes by the type of unit
+uniform float cameraDistanceMultGlyph; // the numbers go away this much nearer than the bars
+
+//__ENGINEUNIFORMBUFFERDEFS__
+//__DEFINES__
+//__ICONRULE__
+
+// What the game's geometry shader for bars reads (LuaUI/Shaders/HealthbarsGL4.geom.glsl).
+out DataVS {
+	uint v_numvertices; // 0: no bar
+	vec4 v_mincolor;
+	vec4 v_maxcolor;
+	vec4 v_centerpos;
+	vec4 v_parameters; // value, how much the bar is there, how much its number is, the place of its sign in the texture
+	vec2 v_sizemodifiers;
+	uvec4 v_bartype_index_ssboloc; // the kind of bar as bits, its row over the unit, where the game reads its value
+};
+
+float shown(float away) {
+	return 1.0 - clamp((clamp(away, BARFADESTART, BARFADEEND) - BARFADESTART) / (BARFADEEND - BARFADESTART), 0.0, 1.0);
+}
+
+void main() {
+	float t = clamp((playhead - frames.x) / max(frames.y - frames.x, 0.0001), 0.0, 1.0);
+	vec3 place = mix(poseA.xyz, poseB.xyz, t);
+	float size = (bar.z > 0.5 ? barOf(frames.z) : 1.0) * bar.y; // the game has a size for the bars of each type
+	bool building = params.z < 0.995;
+	gl_Position = cameraViewProj * vec4(place, 1.0);
+	bool outside = any(lessThan(gl_Position.xyz, -gl_Position.www * CLIPTOLERANCE)) || any(greaterThan(gl_Position.xyz, gl_Position.www * CLIPTOLERANCE));
+	v_numvertices = outside ? 0u : 4u;
+	v_centerpos = vec4(place + vec3(0.0, HEIGHTOFFSET + heightOf(params.w) + 24.0 * size, 0.0), 1.0);
+	v_sizemodifiers = vec2(size, 0.0);
+	float away = distance(cameraViewInv[3].xyz, place);
+	if (bar.x < 0.5) {
+		// Health, from red to green. Not for a unit whose health goes with its construction.
+		v_parameters = vec4(params.y, shown(away), shown(away * cameraDistanceMultGlyph), 0.0625);
+		v_mincolor = vec4(1.0, 0.0, 0.0, 1.0);
+		v_maxcolor = vec4(0.0, 1.0, 0.0, 1.0);
+		v_bartype_index_ssboloc = uvec4(132u, 0u, 32u, 0u);
+		if (building && abs(params.z - params.y) < 0.03) v_numvertices = 0u;
+	} else {
+		// Construction, in white, under the health bar.
+		v_parameters = vec4(params.z, shown(away), shown(away * cameraDistanceMultGlyph), 0.9375);
+		v_mincolor = vec4(1.0);
+		v_maxcolor = vec4(1.0);
+		v_bartype_index_ssboloc = uvec4(7u, 1u, 0u, 0u);
+		if (!building) v_numvertices = 0u;
 	}
 }
 ]]
@@ -512,13 +646,13 @@ out vec2 vUv;
 out vec3 vTeam;
 
 void main() {
-	if (!hasIcon(frames.z)) {
+	if (!hasIcon(iconOf(frames.z))) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		return;
 	}
 	float t = clamp((playhead - frames.x) / max(frames.y - frames.x, 0.0001), 0.0, 1.0);
-	vec4 centre = cameraViewProj * vec4(mix(poseA.xyz, poseB.xyz, t) + vec3(0.0, params.w * 0.5, 0.0), 1.0);
-	centre.xy += corner * iconRule.w * frames.z / viewGeometry.xy * 2.0 * centre.w;
+	vec4 centre = cameraViewProj * vec4(mix(poseA.xyz, poseB.xyz, t) + vec3(0.0, heightOf(params.w) * 0.5, 0.0), 1.0);
+	centre.xy += corner * iconRule.w * iconOf(frames.z) / viewGeometry.xy * 2.0 * centre.w;
 	gl_Position = centre;
 	vUv = mix(iconRect.xw, iconRect.zy, corner * 0.5 + 0.5);
 	vTeam = teamColor[int(params.x + 0.5) % 256].rgb;
@@ -553,12 +687,14 @@ layout (location = 8) in vec4 frames;
 layout (location = 9) in vec4 params;
 layout (location = 12) in vec4 plateRect; // in the plate texture: u and v at the corner -1 -1, u and v at the corner 1 1
 layout (location = 13) in vec4 plate; // width, length in elmos (0: no plate), alpha, phase of the glow
+layout (location = 14) in vec4 more; // x: how the unit or the feature leans
 
 uniform float playhead;
 uniform vec2 fade; // of features, from the camera: where they get smaller and where they are gone; 0 0 for units
 
 //__ENGINEUNIFORMBUFFERDEFS__
 //__ICONRULE__
+//__LEAN__
 
 out vec2 vUv;
 out vec2 vLook; // alpha, glow
@@ -570,12 +706,14 @@ void main() {
 	float away = distance(cameraViewInv[3].xyz, place);
 	float left = fade.y <= 0.0 ? 1.0 : (away > fade.y ? 0.0 : clamp(1.0 - (away * away - fade.x * fade.x) / max(fade.y * fade.y - fade.x * fade.x, 1.0), 0.0, 1.0));
 	// The game draws the plate of a unit it draws as a model.
-	if (plate.x <= 0.0 || left <= 0.0 || isOnlyIcon(cameraViewProj * vec4(place, 1.0), frames.z, frames.w, params.z)) {
+	if (plate.x <= 0.0 || left <= 0.0 || isOnlyIcon(cameraViewProj * vec4(place, 1.0), iconOf(frames.z), frames.w, params.z)) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		return;
 	}
 	float turn = mod(poseB.w - poseA.w + 3.14159265, 6.2831853) - 3.14159265;
-	vec3 spread = rotation3dY(poseA.w + turn * t) * vec3(corner.x * plate.x * 0.5, 0.0, corner.y * plate.y * 0.5) * left;
+	// The plate of a feature lies as the feature does, on the slope.
+	mat3 facing = leaned(rotation3dY(poseA.w + turn * t), fade.y > 0.0 ? leanOf(more.x) : vec2(0.0));
+	vec3 spread = facing * vec3(corner.x * plate.x * 0.5, 0.0, corner.y * plate.y * 0.5) * left;
 	gl_Position = cameraViewProj * vec4(place + spread, 1.0);
 	// The game pulls a plate toward the camera, so the ground under it does not hide it (ZPULL).
 	gl_Position.z -= 512.0 / gl_Position.w;
@@ -608,12 +746,13 @@ local PATCH_VS = [[
 
 layout (location = 0) in vec2 corner; // -1 to 1
 layout (location = 1) in vec4 at; // x, y, z, heading in radians
-layout (location = 2) in vec4 size; // width, length in elmos
+layout (location = 2) in vec4 size; // width, length in elmos; x and z of the up direction
 
 //__ENGINEUNIFORMBUFFERDEFS__
+//__LEAN__
 
 void main() {
-	vec3 spread = rotation3dY(at.w) * vec3(corner.x * size.x * 0.5, 0.0, corner.y * size.y * 0.5);
+	vec3 spread = leaned(rotation3dY(at.w), size.zw) * vec3(corner.x * size.x * 0.5, 0.0, corner.y * size.y * 0.5);
 	gl_Position = cameraViewProj * vec4(at.xyz + spread, 1.0);
 	gl_Position.z -= 512.0 / gl_Position.w; // as the plate
 }
@@ -794,6 +933,11 @@ local function batchFor(self, kind, def, defID, variant)
 		self.batchList[#self.batchList + 1] = batch
 	end
 	return batch
+end
+
+-- x and z of an up direction, -1 to 1 each, in one number a float holds exactly.
+local function twoInOne(x, z)
+	return floor((x * 0.5 + 0.5) * 4095 + 0.5) * 4096 + floor((z * 0.5 + 0.5) * 4095 + 0.5)
 end
 
 -- A new instance at the end of the batch.
@@ -1062,10 +1206,16 @@ local function defInfo(self, defID)
 			local inTexture = icon and icon.atlasTexCoords.atlasIndex == 0
 			info = {
 				batch = batch, height = def.height or 20, radius = radius, flies = def.canFly,
+				-- Two values in one number each (see the vertex shaders): the size of the icon with the
+				-- size the game gives the bars of this type; the height the type claims with the
+				-- height of its model, which the look of a unit under construction goes by.
+				bars = (self.bars and self.bars.scale(defID) or 1) / 8,
+				heights = floor((def.height or 20) + 0.5) + min(max(def.model.maxy or def.height or 20, 0), 2047) / 2048,
 				plate = self.plate and self.plate(defID) or nil,
-				icon = inTexture and Stage.iconSize(icon, radius) or 0,
+				icon = inTexture and floor(Stage.iconSize(icon, radius) * 1024 + 0.5) or 0,
 				rect = inTexture and icon.atlasTexCoords or NO_RECT,
 			}
+			info.iconAndBars = info.icon + info.bars
 		else
 			info = false
 		end
@@ -1074,7 +1224,7 @@ local function defInfo(self, defID)
 	return info
 end
 
-local function compile(name, vertex, fragment, uniformInt, uniformFloat, variant)
+local function compile(name, vertex, fragment, uniformInt, uniformFloat, variant, geometry)
 	local LuaShader = gl.LuaShader
 	local engineDefs = LuaShader.GetEngineUniformBufferDefs()
 	local defines = '#define USEQUATERNIONS ' .. ((Engine.FeatureSupport and Engine.FeatureSupport.transformsInGL4) and '1' or '0') .. '\n' .. (variant or '')
@@ -1083,9 +1233,10 @@ local function compile(name, vertex, fragment, uniformInt, uniformFloat, variant
 		source = source:gsub('//__ENGINEUNIFORMBUFFERDEFS__', function() return engineDefs end)
 		source = source:gsub('//__QUATERNIONDEFS__', function() return LuaShader.GetQuaternionDefs() end)
 		source = source:gsub('//__ICONRULE__', function() return ICON_RULE end)
+		source = source:gsub('//__LEAN__', function() return LEAN end)
 		return source
 	end
-	local shader = LuaShader({ vertex = fill(vertex), fragment = fill(fragment), uniformInt = uniformInt, uniformFloat = uniformFloat }, name)
+	local shader = LuaShader({ vertex = fill(vertex), geometry = geometry and fill(geometry), fragment = fill(fragment), uniformInt = uniformInt, uniformFloat = uniformFloat }, name)
 	if not shader:Initialize() then
 		error(name .. ': the shader did not compile')
 	end
@@ -1097,6 +1248,8 @@ end
 ---   plate(unitDefID) -> { width, length, alpha, u, v, u, v } of the def's ground plate or nil: the
 ---   size in elmos and its place in `plateTexture` at the corners -1 -1 and 1 1 of the plate,
 ---   featurePlate(featureDefID) and featurePlateTexture: the same for trees, rocks and wrecks,
+---   bars = { geometry, fragment = the game's own shaders for the bars over units, defines = their
+---   settings, texture, scale(unitDefID) -> the size of the bars of that type } or nil for plain bars,
 ---   look = { fragment = { unit, feature, tree = the game's own fragment shader, with its settings
 ---   for that kind }, lookup = texture, noise = texture,
 ---   material(unitDefID) -> { key = a name for defs with this look, options = the shader's option
@@ -1109,7 +1262,7 @@ function Stage.new(options)
 	local self = setmetatable({
 		weapon = options.weapon, arc = options.arc, poses = options.poses,
 		plate = options.plate, plateTexture = options.plateTexture, look = options.look,
-		featurePlate = options.featurePlate, featurePlateTexture = options.featurePlateTexture,
+		featurePlate = options.featurePlate, featurePlateTexture = options.featurePlateTexture, bars = options.bars,
 		batches = {}, batchList = {}, defInfo = {}, featureInfo = {}, planBatch = {},
 		where = {}, slot = {}, -- per unit ID, and per feature ID as -1 - ID: its batch and its place in it
 		slice = {}, sliceLength = 0,
@@ -1169,6 +1322,15 @@ function Stage.new(options)
 	self.featureShader = compile('Game Rewind feature shadows', UNIT_VS, SHADOW_FS, { tex2 = 0 }, { playhead = 0, wind = 0, fade = { 0, 0 }, iconRule = rule }, '#define SHADOW 1\n#define FEATURE 1\n')
 	self.planShader = compile('Game Rewind plans', UNIT_VS, PLAN_FS, { tex1 = 0, tex2 = 1 }, { playhead = 0, iconRule = rule })
 	self.barShader = compile('Game Rewind bars', BAR_VS, BAR_FS, nil, { playhead = 0, iconRule = { 0, 0, 0, 0 } })
+	if self.bars then
+		local made, shader = pcall(compile, 'Game Rewind bars as the game', GAME_BAR_VS, self.bars.fragment, { healthbartexture = 0 },
+			{ playhead = 0, bar = { 0, 1, 1 }, cameraDistanceMultGlyph = 3.5, skipGlyphsNumbers = 0 }, self.bars.defines, self.bars.geometry)
+		if made then
+			self.gameBarShader = shader
+		else
+			Spring.Echo('Game Rewind: the plain look for every bar: ' .. tostring(shader))
+		end
+	end
 	self.iconShader = compile('Game Rewind icons', ICON_VS, ICON_FS, { icons = 0 }, { playhead = 0, iconRule = { 0, 0, 0, 0 } })
 	self.ribbonShader = compile('Game Rewind lines', RIBBON_VS, RIBBON_FS, nil, { playhead = 0, fade = SHOT_FADE })
 	self.flashShader = compile('Game Rewind flashes', FLASH_VS, FLASH_FS, nil, { playhead = 0, flash = FLASH_FRAMES })
@@ -1196,7 +1358,7 @@ function Stage.new(options)
 		self.shotLines.count, self.orderLines.count = 0, 0
 	end
 
-	self.unit = function(id, def, team, health, build, ax, ay, az, ah, af, bx, by, bz, bh, bf)
+	self.unit = function(id, def, team, health, build, ax, ay, az, ah, af, bx, by, bz, bh, bf, idle, alx, alz, blx, blz, walked)
 		local info = defInfo(self, def)
 		local plan = id >= PLAN_BASE
 		local target = info and info.batch
@@ -1221,10 +1383,15 @@ function Stage.new(options)
 		local base, data, at = self.base, batch.data, (slot - 1) * STEP
 		data[at + 1], data[at + 2], data[at + 3], data[at + 4] = ax, ay, az, ah
 		data[at + 5], data[at + 6], data[at + 7], data[at + 8] = bx, by, bz, bh
-		data[at + 9], data[at + 10], data[at + 11], data[at + 12] = af - base, bf - base, plan and 0 or info.icon, info.radius
+		data[at + 9], data[at + 10], data[at + 11], data[at + 12] = af - base, bf - base, plan and info.bars or info.iconAndBars, info.radius
 		local altitude = info.flies and by - max(0, Spring.GetGroundHeight(bx, bz)) or nil
-		data[at + 13] = team + 256 * (plan and 0 or self.poses:pick(def, build, altitude))
-		data[at + 14], data[at + 15], data[at + 16] = health, build, info.height
+		data[at + 13], data[at + 14], data[at + 15], data[at + 16] = team, health, build, info.heights
+		data[at + 33], data[at + 35], data[at + 36] = twoInOne(alx or 0, alz or 0), walked or 0, twoInOne(blx or 0, blz or 0)
+		local pose, walks = 0, 0
+		if not plan then
+			pose, walks = self.poses:pick(def, build, altitude, idle)
+		end
+		data[at + 34] = walks == 1 and -pose or pose
 		local rect = info.rect
 		data[at + 17], data[at + 18], data[at + 19], data[at + 20] = rect.x0, rect.y0, rect.x1, rect.y1
 		data[at + 21], data[at + 22], data[at + 23], data[at + 24] = 0, 0, 0, 0
@@ -1315,7 +1482,8 @@ end
 --- A tree, a rock or a wreck, as it was at the rewound moment.
 --- @param heading number in radians
 --- @param size number 1 for the size of the model file
-function Stage:feature(id, def, x, y, z, heading, size, team)
+--- @param upX number|nil its up direction: a wreck lies as the slope under it does
+function Stage:feature(id, def, x, y, z, heading, size, team, upX, _, upZ)
 	local info = featureInfo(self, def)
 	local key = -1 - id
 	if not info or self.where[key] then
@@ -1327,7 +1495,7 @@ function Stage:feature(id, def, x, y, z, heading, size, team)
 	data[at + 1], data[at + 2], data[at + 3], data[at + 4] = x, y, z, heading
 	data[at + 5], data[at + 6], data[at + 7], data[at + 8] = x, y, z, heading
 	data[at + 9], data[at + 10], data[at + 11], data[at + 12] = 0, 0, 0, size
-	data[at + 13], data[at + 14], data[at + 15], data[at + 16] = team or 0, 1, 1, info.height -- whole and built
+	data[at + 13], data[at + 14], data[at + 15], data[at + 16] = team or -1, 1, 1, floor(info.height + 0.5) -- whole and built
 	for i = 17, 24 do
 		data[at + i] = 0
 	end
@@ -1341,6 +1509,8 @@ function Stage:feature(id, def, x, y, z, heading, size, team)
 	end
 	-- The size and the wind of a tree go by its ID, as in the game.
 	data[at + 32] = id * 0.1
+	local lies = twoInOne(upX or 0, upZ or 0)
+	data[at + 33], data[at + 34], data[at + 35], data[at + 36] = lies, 0, 0, lies
 	mark(batch, slot)
 end
 
@@ -1364,7 +1534,8 @@ end
 --- taken out of the picture; what is recorded there gets a plate of the stage.
 --- @param id any a name for the plate
 --- @param heading number in radians
-function Stage:livePlate(id, x, y, z, heading, width, length)
+--- @param upX number|nil x and z of its up direction: the plate of a wreck lies on the slope with it
+function Stage:livePlate(id, x, y, z, heading, width, length, upX, upZ)
 	local patches = self.patches
 	local slot = patches.slot[id]
 	if not slot then
@@ -1373,7 +1544,7 @@ function Stage:livePlate(id, x, y, z, heading, width, length)
 	end
 	local data, at = patches.data, (slot - 1) * PATCH_STEP
 	data[at + 1], data[at + 2], data[at + 3], data[at + 4] = x, y, z, heading
-	data[at + 5], data[at + 6], data[at + 7], data[at + 8] = width, length, 0, 0
+	data[at + 5], data[at + 6], data[at + 7], data[at + 8] = width, length, upX or 0, upZ or 0
 	patches.stale = true
 end
 
@@ -1419,13 +1590,13 @@ function Stage:deleteCopies()
 end
 
 -- The textures of the screen copies: colour and depth of the world, colour and depth of the scene,
--- colour of the bare ground.
+-- colour of the bare ground, colour and depth of the world after the game's widgets drew on it.
 local function copies(self)
 	if not self.copies then
 		local list = {}
-		for i = 1, 5 do
+		for i = 1, 7 do
 			list[i] = gl.CreateTexture(self.viewX, self.viewY, {
-				format = i % 2 == 0 and GL_DEPTH_COMPONENT32 or nil,
+				format = DEPTH_COPY[i] and GL_DEPTH_COMPONENT32 or nil,
 				min_filter = GL.NEAREST, mag_filter = GL.NEAREST,
 				wrap_s = GL.CLAMP_TO_EDGE, wrap_t = GL.CLAMP_TO_EDGE,
 			})
@@ -1440,11 +1611,19 @@ local function copy(self, colour, depth)
 	gl.CopyToTexture(depth, 0, 0, self.viewLeft, self.viewBottom, self.viewX, self.viewY)
 end
 
-local function restore(self, colour, depth)
+-- Puts a copy of the screen back.
+-- @param shapes boolean only where the game drew the shape of a planned building: its widget for
+-- those marks their pixels with a stencil bit (GHOST_STENCIL_BIT in gfx_DrawUnitShape_GL4.lua)
+local function restore(self, colour, depth, shapes)
 	gl.DepthTest(GL.ALWAYS)
 	gl.DepthMask(true)
 	gl.Blending(false)
 	gl.Culling(false)
+	if shapes then
+		gl.StencilTest(true)
+		gl.StencilMask(0)
+		gl.StencilFunc(GL.EQUAL, SHAPE_BIT, SHAPE_BIT)
+	end
 	gl.UseShader(self.restoreShader)
 	gl.Texture(0, colour)
 	gl.Texture(1, depth)
@@ -1452,6 +1631,11 @@ local function restore(self, colour, depth)
 	gl.Texture(0, false)
 	gl.Texture(1, false)
 	gl.UseShader(0)
+	if shapes then
+		gl.StencilFunc(GL.ALWAYS, 0, 255)
+		gl.StencilMask(255)
+		gl.StencilTest(false)
+	end
 	gl.DepthTest(GL.LEQUAL)
 end
 
@@ -1518,14 +1702,37 @@ function Stage:copyWorld()
 	rule[4] = Stage.iconPixels(Spring.GetConfigFloat('UnitIconScaleUI', 1), self.viewX, self.viewY)
 end
 
---- In DrawOpaqueUnitsLua of the main pass: takes the live units out again, and the trees, rocks and
---- wrecks the game drew with them.
-function Stage:restoreWorld()
+--- In DrawUnitsPostDeferred: the last call before the game draws its units into the picture, after
+--- every widget drew on the ground (the map's grass is one of the last). Only a game that draws its
+--- models a first time for their surfaces makes this call.
+function Stage:copyWorldLate()
 	if self.worldCopied then
 		local list = copies(self)
-		restore(self, list[1], list[2])
-		self.worldCopied = false
+		copy(self, list[6], list[7])
+		self.lateCopied = true
 	end
+end
+
+--- In DrawAlphaUnitsLua of the main pass, which comes after the game drew its units, its features and
+--- the models of its shots: takes all of those out again. The planned buildings of the live game go
+--- too: the first picture of the frame is from before the game drew them.
+--- @return boolean true on the first call of a frame: the recorded world is to be drawn now
+function Stage:restoreWorld()
+	if not self.worldCopied then
+		return false
+	end
+	-- The engine cuts what it draws here at the water line, with a clip distance that only its own
+	-- shaders write. It sets the switch again after this call.
+	gl.ClipDistance(3, false)
+	local list = copies(self)
+	if self.lateCopied then
+		restore(self, list[6], list[7])
+		restore(self, list[1], list[2], true)
+	else
+		restore(self, list[1], list[2])
+	end
+	self.worldCopied, self.lateCopied = false, false
+	return true
 end
 
 --- In DrawWorldPreParticles of the main pass above water: keeps the picture before the live effects.
@@ -1705,9 +1912,39 @@ function Stage:drawUnits(playhead)
 	gl.Culling(false)
 end
 
+-- The bars over the units: one pass for the health and one for the construction, as the game has a
+-- bar of its own for each.
+local function drawBars(self, now, size, bySize)
+	local shader = self.gameBarShader
+	if not shader then
+		drawQuads(self, self.barShader, now)
+		return
+	end
+	gl.DepthTest(true)
+	gl.DepthMask(true)
+	gl.Texture(0, self.bars.texture)
+	shader:Activate()
+	shader:SetUniform('playhead', now)
+	for pass = 0, 1 do
+		shader:SetUniform('bar', pass, size, bySize and 1 or 0)
+		for i = 1, #self.batchList do
+			local batch = self.batchList[i]
+			if batch.count > 0 and batch.kind == UNIT then
+				batch.quads:DrawArrays(GL.POINTS, 1, 0, batch.count)
+			end
+		end
+	end
+	shader:Deactivate()
+	gl.Texture(0, false)
+	gl.DepthMask(false)
+	gl.DepthTest(false)
+end
+
 --- Draws the recorded orders, shots and blasts, and the icons and bars of the units. Call after
 --- restoreScene.
-function Stage:drawEffects(playhead)
+--- @param barSize number|nil the size the player gave the game's bars; nil when the game shows no bars
+--- @param barsBySize boolean|nil whether the game makes the bars of a large unit larger
+function Stage:drawEffects(playhead, barSize, barsBySize)
 	local base = self.base
 	if not base then
 		return
@@ -1751,7 +1988,9 @@ function Stage:drawEffects(playhead)
 	gl.Texture(0, '$icons0')
 	drawQuads(self, self.iconShader, now)
 	gl.Texture(0, false)
-	drawQuads(self, self.barShader, now)
+	if barSize then
+		drawBars(self, now, barSize, barsBySize)
+	end
 end
 
 --- @return integer units on the stage
@@ -1781,6 +2020,9 @@ function Stage:delete()
 	self.ribbon:Delete()
 	for _, shader in ipairs({ self.shaders[UNIT], self.shaders[FEATURE], self.planShader, self.shadowShader, self.featureShader, self.plateShader, self.patchShader, self.barShader, self.iconShader, self.ribbonShader, self.flashShader }) do
 		shader:Finalize()
+	end
+	if self.gameBarShader then
+		self.gameBarShader:Finalize()
 	end
 	if self.shaders[TREE] ~= self.shaders[FEATURE] then
 		self.shaders[TREE]:Finalize()

@@ -22,7 +22,7 @@ History.__index = History
 --   hp:    frame, id, health + build * 256
 --   shot:  frame of impact, flight frames, weapon def, team, from x y z, to x y z
 --   order: frame, kind + queued * 256, from x y z, to x y z
-History.STRIDE = { key = 8, life = 10, seg = 7, hp = 3, shot = 10, order = 8 }
+History.STRIDE = { key = 10, life = 11, seg = 8, hp = 3, shot = 10, order = 8 }
 History.STREAMS = { 'key', 'life', 'seg', 'hp', 'shot', 'order' }
 History.BIAS = 1024
 
@@ -156,46 +156,46 @@ local function open(self, frame)
 end
 
 --- A unit in sight at the first frame of the newest chunk.
-function History:key(id, def, team, x, y, z, heading, hp)
+function History:key(id, def, team, x, y, z, heading, hp, lean, walked)
 	local chunk = self.chunks[self.tail]
 	local data, n = chunk.data.key, chunk.n.key
 	data[n + 1], data[n + 2], data[n + 3], data[n + 4] = id, def, team, x
-	data[n + 5], data[n + 6], data[n + 7], data[n + 8] = y, z, heading, hp
-	chunk.n.key = n + 8
+	data[n + 5], data[n + 6], data[n + 7], data[n + 8], data[n + 9], data[n + 10] = y, z, heading, hp, lean, walked
+	chunk.n.key = n + 10
 end
 
 --- @param kind integer 1 came in sight, 2 died, 3 left sight
-function History:life(frame, id, kind, def, team, x, y, z, heading, hp)
+function History:life(frame, id, kind, def, team, x, y, z, heading, hp, lean)
 	local chunk = open(self, frame)
 	if not chunk then
 		return false
 	end
 	local data, n = chunk.data.life, chunk.n.life
 	data[n + 1], data[n + 2], data[n + 3], data[n + 4], data[n + 5] = frame - chunk.first + BIAS, id, kind, def, team
-	data[n + 6], data[n + 7], data[n + 8], data[n + 9], data[n + 10] = x, y, z, heading, hp
-	chunk.n.life = n + 10
+	data[n + 6], data[n + 7], data[n + 8], data[n + 9], data[n + 10], data[n + 11] = x, y, z, heading, hp, lean
+	chunk.n.life = n + 11
 	return true
 end
 
-local function putSeg(chunk, start, id, duration, x, y, z, heading)
+local function putSeg(chunk, start, id, duration, x, y, z, heading, lean)
 	local data, n = chunk.data.seg, chunk.n.seg
 	data[n + 1], data[n + 2], data[n + 3] = start - chunk.first + BIAS, id, duration
-	data[n + 4], data[n + 5], data[n + 6], data[n + 7] = x, y, z, heading
-	chunk.n.seg = n + 7
+	data[n + 4], data[n + 5], data[n + 6], data[n + 7], data[n + 8] = x, y, z, heading, lean
+	chunk.n.seg = n + 8
 end
 
 --- A move from the unit's pose at `start` to this pose, `duration` frames later. A move that started
 --- before the newest chunk ends in it (the recorder ends every open move when a chunk starts), so it
 --- is written to both.
-function History:seg(start, id, duration, x, y, z, heading)
+function History:seg(start, id, duration, x, y, z, heading, lean)
 	local chunk = open(self, start)
 	if not chunk then
 		return false
 	end
-	putSeg(chunk, start, id, duration, x, y, z, heading)
+	putSeg(chunk, start, id, duration, x, y, z, heading, lean)
 	local newest = self.chunks[self.tail]
 	if chunk ~= newest then
-		putSeg(newest, start, id, duration, x, y, z, heading)
+		putSeg(newest, start, id, duration, x, y, z, heading, lean)
 	end
 	return true
 end

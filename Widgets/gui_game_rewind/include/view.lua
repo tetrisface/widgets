@@ -8,11 +8,15 @@
 --
 -- The stage port:
 --   clear()
---   unit(id, def, team, health, build, ax, ay, az, ah, af, bx, by, bz, bh, bf)   new or changed
+--   unit(id, def, team, health, build, ax, ay, az, ah, af, bx, by, bz, bh, bf, idle, alx, alz, blx, blz, walked)   new or changed
 --   unitGone(id)
 --   shots(array, count)    runs of History.STRIDE.shot values, frames absolute, positions in elmos
 --   orders(array, count)   runs of History.STRIDE.order values, likewise
--- Positions are in elmos, headings in radians, health and build from 0 to 1.
+-- Positions are in elmos, headings in radians, health and build from 0 to 1. `idle` is true for a
+-- built unit that has another pose for its work and is not at work. alx, alz and blx, blz are x and
+-- z of the unit's up direction at pose A and at pose B: how it leans on a slope or in a turn.
+-- `walked` is the elmos the unit has walked before pose A: its steps go by it, so they are the same
+-- from whichever side the playhead comes.
 
 local View = {}
 View.__index = View
@@ -27,7 +31,15 @@ local SLACK_FRAMES = 60 -- a window is good for this many frames of play
 
 View.FLASH_FRAMES, View.LEAD_FRAMES, View.ORDER_FRAMES = FLASH_FRAMES, LEAD_FRAMES, ORDER_FRAMES
 
-local PER_UNIT = { 'def', 'team', 'hp', 'build', 'born', 'ax', 'ay', 'az', 'ah', 'af', 'bx', 'by', 'bz', 'bh', 'bf' }
+local PER_UNIT = { 'def', 'team', 'hp', 'build', 'idle', 'born', 'ax', 'ay', 'az', 'ah', 'af', 'bx', 'by', 'bz', 'bh', 'bf', 'alx', 'alz', 'blx', 'blz', 'walked' }
+local KEY, LIFE, SEG = 10, 11, 8 -- values per record, as History.STRIDE has them
+
+-- A recorded level: health in its low byte; in the high byte construction as 0 to 253, 254 for a
+-- built unit that is not at work, 255 for any other built unit.
+local function levels(value)
+	local state = floor(value / 256)
+	return (value % 256) / 255, state >= 254 and 1 or state / 253, state == 254
+end
 
 function View.new(history, codec, stage)
 	local self = setmetatable({ history = history, codec = codec, stage = stage, bias = history.BIAS }, View)
@@ -56,16 +68,19 @@ end
 local function show(self, id)
 	self.stage.unit(id, self.def[id], self.team[id], self.hp[id], self.build[id],
 		self.ax[id], self.ay[id], self.az[id], self.ah[id], self.af[id],
-		self.bx[id], self.by[id], self.bz[id], self.bh[id], self.bf[id])
+		self.bx[id], self.by[id], self.bz[id], self.bh[id], self.bf[id], self.idle[id],
+		self.alx[id], self.alz[id], self.blx[id], self.blz[id], self.walked[id])
 end
 
 -- A unit that stands at a pose since `frame`. Records of before `born` are of another unit that
 -- had the ID.
-local function place(self, id, def, team, x, y, z, heading, health, frame, born)
+local function place(self, id, def, team, x, y, z, heading, health, lean, walked, frame, born)
 	local codec = self.codec
 	x, y, z, heading = codec.unX(x), codec.unY(y), codec.unZ(z), codec.unHeading(heading)
+	local leanX, leanZ = codec.unLean(lean)
+	self.alx[id], self.alz[id], self.blx[id], self.blz[id], self.walked[id] = leanX, leanZ, leanX, leanZ, walked
 	self.def[id], self.team[id], self.born[id] = def, team, born
-	self.hp[id], self.build[id] = (health % 256) / 255, floor(health / 256) / 255
+	self.hp[id], self.build[id], self.idle[id] = levels(health)
 	self.ax[id], self.ay[id], self.az[id], self.ah[id], self.af[id] = x, y, z, heading, frame
 	self.bx[id], self.by[id], self.bz[id], self.bh[id], self.bf[id] = x, y, z, heading, frame
 end
@@ -74,14 +89,15 @@ local function applyLife(self, data, at, first, quiet)
 	local id = data[at + 1]
 	if data[at + 2] == SPAWN then
 		local frame = data[at] - self.bias + first
-		place(self, id, data[at + 3], data[at + 4], data[at + 5], data[at + 6], data[at + 7], data[at + 8], data[at + 9], frame, frame)
+		place(self, id, data[at + 3], data[at + 4], data[at + 5], data[at + 6], data[at + 7], data[at + 8], data[at + 9], data[at + 10], 0, frame, frame)
 		if not quiet then
 			show(self, id)
 		end
 	elseif self.def[id] then
-		self.def[id], self.team[id], self.born[id], self.hp[id], self.build[id] = nil, nil, nil, nil, nil
+		self.def[id], self.team[id], self.born[id], self.hp[id], self.build[id], self.idle[id] = nil, nil, nil, nil, nil, nil
 		self.ax[id], self.ay[id], self.az[id], self.ah[id], self.af[id] = nil, nil, nil, nil, nil
 		self.bx[id], self.by[id], self.bz[id], self.bh[id], self.bf[id] = nil, nil, nil, nil, nil
+		self.alx[id], self.alz[id], self.blx[id], self.blz[id], self.walked[id] = nil, nil, nil, nil, nil
 		if not quiet then
 			self.stage.unitGone(id)
 		end
@@ -96,9 +112,14 @@ local function applySeg(self, data, at, first, quiet)
 		return
 	end
 	local codec = self.codec
+	-- The move before this one is walked.
+	local dx, dz = self.bx[id] - self.ax[id], self.bz[id] - self.az[id]
+	self.walked[id] = self.walked[id] + (dx * dx + dz * dz) ^ 0.5
 	self.ax[id], self.ay[id], self.az[id], self.ah[id], self.af[id] = self.bx[id], self.by[id], self.bz[id], self.bh[id], start
+	self.alx[id], self.alz[id] = self.blx[id], self.blz[id]
 	self.bx[id], self.by[id], self.bz[id] = codec.unX(data[at + 3]), codec.unY(data[at + 4]), codec.unZ(data[at + 5])
 	self.bh[id], self.bf[id] = codec.unHeading(data[at + 6]), start + data[at + 2]
+	self.blx[id], self.blz[id] = codec.unLean(data[at + 7])
 	if not quiet then
 		show(self, id)
 	end
@@ -109,8 +130,7 @@ local function applyHp(self, data, at, first, quiet)
 	if not self.def[id] or data[at] - self.bias + first <= self.born[id] then
 		return
 	end
-	local value = data[at + 2]
-	self.hp[id], self.build[id] = (value % 256) / 255, floor(value / 256) / 255
+	self.hp[id], self.build[id], self.idle[id] = levels(data[at + 2])
 	if not quiet then
 		show(self, id)
 	end
@@ -130,14 +150,14 @@ local function extend(self, chunk, passed)
 	end
 	local seg, n = data.seg, chunk.n.seg
 	local head, link = index.head, index.link
-	for at = index.n + 1, n, 7 do
+	for at = index.n + 1, n, SEG do
 		local offset = seg[at]
-		link[(at + 6) / 7] = head[offset]
+		link[(at + SEG - 1) / SEG] = head[offset]
 		head[offset] = at
 	end
 	index.n = n
 	if passed then
-		for at = self.segSeen + 1, n, 7 do
+		for at = self.segSeen + 1, n, SEG do
 			if seg[at] <= passed then
 				applySeg(self, seg, at, chunk.first, false)
 			end
@@ -155,7 +175,7 @@ local function step(self, chunk, from, to)
 	local at = self.lifeAt
 	while at <= n and data[at] <= limit do
 		applyLife(self, data, at, first, false)
-		at = at + 10
+		at = at + LIFE
 	end
 	self.lifeAt = at
 
@@ -166,7 +186,7 @@ local function step(self, chunk, from, to)
 		at = head[offset]
 		while at do
 			applySeg(self, seg, at, first, false)
-			at = link[(at + 6) / 7]
+			at = link[(at + SEG - 1) / SEG]
 		end
 	end
 
@@ -240,20 +260,20 @@ function View:seek(frame)
 	self:forgetAll()
 
 	local data = chunk.data.key
-	for at = 1, chunk.n.key, 8 do
-		place(self, data[at], data[at + 1], data[at + 2], data[at + 3], data[at + 4], data[at + 5], data[at + 6], data[at + 7], first, first - bias)
+	for at = 1, chunk.n.key, KEY do
+		place(self, data[at], data[at + 1], data[at + 2], data[at + 3], data[at + 4], data[at + 5], data[at + 6], data[at + 7], data[at + 8], self.codec.unWalked(data[at + 9]), first, first - bias)
 	end
 
 	data = chunk.data.life
 	local n, at = chunk.n.life, 1
 	while at <= n and data[at] <= limit do
 		applyLife(self, data, at, first, true)
-		at = at + 10
+		at = at + LIFE
 	end
 	self.lifeAt = at
 
 	data = chunk.data.seg
-	for i = 1, chunk.n.seg, 7 do
+	for i = 1, chunk.n.seg, SEG do
 		if data[i] <= limit then
 			applySeg(self, data, i, first, true)
 		end

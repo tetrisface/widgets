@@ -78,6 +78,17 @@ test('a position and a heading come back as they went in', function()
 	near(codec.unHeading(codec.heading(-32768)), -math.pi, 0.001, 'north')
 end)
 
+test('the lean of a unit comes back within half a degree, and level is level', function()
+	local codec = Codec.new(8192, 8192, 0, 500)
+	local x, z = codec.unLean(codec.lean(0, 0))
+	eq(x == 0 and z == 0, true, 'a unit on level ground')
+	x, z = codec.unLean(codec.lean(0.5, -0.3))
+	near(x, 0.5, 0.005, 'x of the up direction')
+	near(z, -0.3, 0.005, 'z of the up direction')
+	x, z = codec.unLean(codec.lean(-1.5, 7))
+	eq(x == -1 and z == 1, true, 'a value off the range stops at its end')
+end)
+
 test('a value off the range stops at the end of the range', function()
 	local codec = Codec.new(16384, 12288, -300, 900)
 	eq(codec.x(-90000), 0, 'far west')
@@ -94,16 +105,16 @@ print('history')
 test('records read back the same before and after their chunk is sealed', function()
 	local history = newHistory()
 	history:roll(0)
-	history:key(7, 31, 2, 100, 200, 300, 400, 255)
-	history:life(3, 9, 1, 44, 1, 10, 20, 30, 40, 513)
+	history:key(7, 31, 2, 100, 200, 300, 400, 255, 32639, 0)
+	history:life(3, 9, 1, 44, 1, 10, 20, 30, 40, 513, 32639)
 	history:hp(8, 9, 300)
 	local function check(label)
 		local chunk = history:read(history:find(5))
 		eq(chunk.first, 0, label .. ' first frame')
-		eq(chunk.n.key, 8, label .. ' key values')
+		eq(chunk.n.key, History.STRIDE.key, label .. ' key values')
 		eq(chunk.data.key[1], 7, label .. ' key id')
 		eq(chunk.data.key[8], 255, label .. ' key health')
-		eq(chunk.n.life, 10, label .. ' life values')
+		eq(chunk.n.life, History.STRIDE.life, label .. ' life values')
 		eq(chunk.data.life[1], 3 + History.BIAS, label .. ' life frame')
 		eq(chunk.data.life[2], 9, label .. ' life id')
 		eq(chunk.data.life[10], 513, label .. ' life health')
@@ -121,11 +132,11 @@ test('a segment that ends in the next chunk is in both chunks', function()
 	local history = newHistory()
 	history:roll(0)
 	history:roll(450)
-	history:seg(440, 5, 30, 1, 2, 3, 4)
+	history:seg(440, 5, 30, 1, 2, 3, 4, 32639)
 	local first, second = history:read(history:find(440)), history:read(history:find(450))
-	eq(first.n.seg, 7, 'in the chunk it starts in')
+	eq(first.n.seg, History.STRIDE.seg, 'in the chunk it starts in')
 	eq(first.data.seg[1], 440 + History.BIAS, 'start in the first chunk')
-	eq(second.n.seg, 7, 'in the chunk it ends in')
+	eq(second.n.seg, History.STRIDE.seg, 'in the chunk it ends in')
 	eq(second.data.seg[1], History.BIAS - 10, 'start before the second chunk')
 	eq(second.data.seg[3], 30, 'duration')
 end)
@@ -201,6 +212,14 @@ local function newGame(config, maxBytes)
 				if unit then
 					return unit.health, unit.build
 				end
+			end,
+			lean = function(id)
+				local unit = game.units[id]
+				return unit and unit.lean or 0, 0
+			end,
+			-- Only a unit with a pose of its own for its work says whether it works.
+			active = function(id)
+				return game.units[id] and game.units[id].working
 			end,
 		},
 		defs = {
@@ -324,8 +343,25 @@ local function newStage()
 	stage.clear = function()
 		stage.units, stage.clears = {}, stage.clears + 1
 	end
-	stage.unit = function(id, def, team, hp, build, ax, ay, az, ah, af, bx, by, bz, bh, bf)
-		stage.units[id] = { def = def, team = team, hp = hp, build = build, ax = ax, ay = ay, az = az, ah = ah, af = af, bx = bx, by = by, bz = bz, bh = bh, bf = bf }
+	stage.unit = function(id, def, team, hp, build, ax, ay, az, ah, af, bx, by, bz, bh, bf, idle, leanA, _, leanB, _, walked)
+		stage.units[id] = {
+			def = def, team = team, hp = hp, build = build, ax = ax, ay = ay, az = az, ah = ah, af = af, bx = bx, by = by, bz = bz, bh = bh, bf = bf,
+			idle = idle, leanA = leanA, leanB = leanB, walked = walked,
+		}
+	end
+
+	--- @return number elmos the unit has walked at a frame: what its steps go by
+	function stage:walked(id, frame)
+		local unit = self.units[id]
+		local t = unit.bf > unit.af and math.max(0, math.min(1, (frame - unit.af) / (unit.bf - unit.af))) or 1
+		return unit.walked + t * math.sqrt((unit.bx - unit.ax) ^ 2 + (unit.bz - unit.az) ^ 2)
+	end
+
+	--- @return number how far the unit leans along x at a frame
+	function stage:lean(id, frame)
+		local unit = self.units[id]
+		local t = unit.bf > unit.af and math.max(0, math.min(1, (frame - unit.af) / (unit.bf - unit.af))) or 1
+		return unit.leanA + (unit.leanB - unit.leanA) * t
 	end
 	stage.unitGone = function(id)
 		stage.units[id] = nil
@@ -614,6 +650,109 @@ test('health and build progress in the view follow the game', function()
 	view:seek(480)
 	near(stage.units[2].build, 1, 0.001, 'built, from the keyframe')
 	near(stage.units[2].hp, 0.4, 0.01, 'health, from the keyframe')
+end)
+
+test('a unit leans in the view as it leaned in the game: on a slope, and when the slope changes under it', function()
+	local game = newGame()
+	game:run(1)
+	local tank = game:add(1, TANK, 1000, 1000, EAST)
+	tank.lean = 0.3 -- it comes in sight on a slope
+	game.recorder:unitAdded(1, TANK, 0)
+	local parked = game:add(2, TANK, 3000, 1000, EAST)
+	parked.lean = -0.2
+	game.recorder:unitAdded(2, TANK, 0)
+	local leans = {}
+	game:run(700, function(frame)
+		tank.x = tank.x + 2
+		-- The ground gets steeper under the tank from frame 200 to 260, on its straight way.
+		tank.lean = 0.3 + 0.4 * math.max(0, math.min(1, (frame - 200) / 60))
+		leans[frame] = tank.lean
+	end)
+	game.recorder:flush()
+
+	local stage = newStage()
+	local view = View.new(game.history, game.codec, stage)
+	for _, frame in ipairs({ 5, 150, 230, 300, 520, 650 }) do
+		view:seek(frame)
+		near(stage:lean(1, frame), leans[frame], 0.13, 'the lean of the tank at frame ' .. frame .. ', by a seek')
+		near(stage:lean(2, frame), -0.2, 0.005, 'the lean of the parked tank at frame ' .. frame)
+	end
+	view:seek(100)
+	for frame = 101, 640 do
+		view:advance(frame)
+		near(stage:lean(1, frame), leans[frame], 0.13, 'the lean of the tank at frame ' .. frame .. ', by playing forward')
+	end
+end)
+
+test('how far a unit has walked is the same by a seek, by playing forward and after a new chunk: its steps do not jump', function()
+	local game = newGame()
+	game:run(1)
+	local tank = game:add(1, TANK, 1000, 1000, EAST)
+	local truth = runAndKeep(game, tank, PATH_FRAMES, driver(tank, PATH))
+	game.recorder:flush()
+	local way, walked = 0, {}
+	for frame = 2, PATH_FRAMES do
+		local before = truth[frame - 1] or { x = 1000, z = 1000 }
+		way = way + math.sqrt((truth[frame].x - before.x) ^ 2 + (truth[frame].z - before.z) ^ 2)
+		walked[frame] = way
+	end
+
+	local stage = newStage()
+	local view = View.new(game.history, game.codec, stage)
+	for _, frame in ipairs({ 100, 440, 460, 700, 1000, 1300 }) do
+		view:seek(frame)
+		near(stage:walked(1, frame), walked[frame], 12, 'elmos walked at frame ' .. frame .. ', by a seek')
+	end
+	view:seek(100)
+	local last = stage:walked(1, 100)
+	for frame = 101, 1300 do
+		view:advance(frame)
+		local now = stage:walked(1, frame)
+		eq(now >= last - 0.01 and now - last < 4, true, 'a step of ' .. (now - last) .. ' elmos at frame ' .. frame .. ' while playing forward')
+		last = now
+	end
+	-- Playing backward is a seek per frame: a step back is as small as a step forward.
+	for frame = 1299, 900, -1 do
+		view:seek(frame)
+		local now = stage:walked(1, frame)
+		eq(last - now >= -0.5 and last - now < 4, true, 'a step of ' .. (last - now) .. ' elmos back at frame ' .. frame)
+		last = now
+	end
+end)
+
+test('a factory is shown at work while it worked and idle after it stopped', function()
+	local game = newGame()
+	game:run(1)
+	local factory = game:add(2, TURRET, 2000, 1000)
+	factory.build, factory.working = 0.5, false
+	game.recorder:unitAdded(2, TURRET, 0)
+	game:add(3, TURRET, 3000, 1000) -- a wall: it has one pose, at work or not
+	game:run(100)
+	factory.build = 1
+	game.recorder:finished(2)
+	game:run(100)
+	factory.working = true -- frame 201
+	game:run(300)
+	factory.working = false -- frame 501
+	game:run(300)
+
+	local stage = newStage()
+	local view = View.new(game.history, game.codec, stage)
+	view:seek(50)
+	near(stage.units[2].build, 0.5, 0.01, 'under construction')
+	eq(stage.units[2].idle, false, 'a unit under construction is not a built unit that waits')
+	view:seek(190)
+	near(stage.units[2].build, 1, 0.001, 'built')
+	eq(stage.units[2].idle, true, 'built, before its first work')
+	view:advance(400)
+	eq(stage.units[2].idle, false, 'at work')
+	eq(stage.units[3].idle, false, 'the wall')
+	view:advance(700)
+	eq(stage.units[2].idle, true, 'after its work, by playing forward')
+	view:seek(700)
+	eq(stage.units[2].idle, true, 'after its work, from a keyframe')
+	view:seek(400)
+	eq(stage.units[2].idle, false, 'at work, by a seek')
 end)
 
 test('a unit that is made complete in one frame shows as built', function()
@@ -1029,6 +1168,134 @@ test('a unit that is gone gives no pose, also when its ID belongs to another uni
 	eq(hangar.reads, 0, 'nothing is read')
 end)
 
+local BOT, ROLLER = 5, 6
+
+-- Bots of three pieces: a body that bobs and two legs that swing, once per `period` frames of
+-- walking. A roller drives and no piece of it moves.
+local function newParade(period)
+	local parade = { units = {}, frame = 0 }
+	parade.poses = Poses.new({
+		active = function() end,
+		pieceCount = function() return 3 end,
+		matrix = function(id, piece)
+			local unit = parade.units[id]
+			local phase = unit.def == BOT and 2 * math.pi * unit.steps / period or 0
+			if piece == 1 then
+				return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 20 + math.sin(2 * phase), 0, 1
+			end
+			local swing = (piece == 2 and 0.5 or -0.5) * math.sin(phase) + (unit.aiming and 1 or 0)
+			local c, s = math.cos(swing), math.sin(swing)
+			return 1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, piece == 2 and 5 or -5, 10, 0, 1
+		end,
+		speed = function(id)
+			return parade.units[id] and parade.units[id].speed
+		end,
+		calm = function(id)
+			return not parade.units[id].aiming
+		end,
+		walks = function() return 2 end, -- the top speed of both types, in elmos per frame
+	})
+	function parade:add(id, def, speed)
+		self.units[id] = { def = def, speed = speed, steps = 0 }
+		self.poses:addWalker(id, def)
+		return self.units[id]
+	end
+	function parade:run(frames)
+		for _ = 1, frames do
+			self.frame = self.frame + 1
+			for _, unit in pairs(self.units) do
+				unit.steps = unit.steps + unit.speed / 2 -- a bot at half speed takes half steps
+			end
+			self.poses:frame()
+			if self.frame % 30 == 0 then
+				self.poses:check(self.frame)
+			end
+		end
+	end
+	return parade
+end
+
+-- The height of the toe of a leg in a frame of a recorded walk.
+local function toe(poses, walk, frame, piece)
+	local _, y = placed(poses, walk.first + frame * walk.pieces, piece, 0, 0, 1)
+	return y
+end
+
+test('the walk of a type is read from a unit that walks: a cycle of steps and how far it carries', function()
+	local parade = newParade(24)
+	parade:add(1, BOT, 2)
+	eq(select(2, parade.poses:pick(BOT, 1)), 0, 'no walk before one was seen')
+	parade:run(200)
+	local walk = parade.poses.walk[BOT]
+	eq(walk and walk.frames, 12, 'frames kept of a cycle of 24: every second one')
+	eq(walk.pieces, 3, 'pieces')
+	near(walk.stride, 48, 0.01, 'elmos per cycle')
+	-- What the vertex shader reads in the piece before the first frame.
+	local head = (walk.first - 2) * 12
+	eq(parade.poses.rows[head + 1], 12, 'the head of the walk: frames')
+	eq(parade.poses.rows[head + 2], 3, 'the head of the walk: pieces')
+	near(parade.poses.rows[head + 3], 48, 0.01, 'the head of the walk: elmos per cycle')
+	eq(parade.poses.count, walk.first - 1 + 12 * 3, 'pieces kept: the head and twelve frames of three')
+	local pose, kind = parade.poses:pick(BOT, 1)
+	eq(pose, walk.first, 'the pose of a built bot is its walk')
+	eq(kind, 1, 'and it is a cycle, not one pose')
+	eq(parade.poses:pick(BOT, 0.5), 0, 'a bot under construction stands as its model file has it')
+	for frame = 0, 5 do
+		-- Half a cycle later the legs have changed places.
+		near(toe(parade.poses, walk, frame, 2), toe(parade.poses, walk, frame + 6, 3), 1e-3, 'the left toe at frame ' .. frame .. ' and the right toe half a cycle later')
+	end
+	eq(math.abs(toe(parade.poses, walk, 0, 2) - toe(parade.poses, walk, 3, 2)) > 0.1, true, 'the leg moves within the cycle')
+	eq(next(parade.poses.walkers), nil, 'units that wait for their type to be read')
+end)
+
+test('a cycle with an odd number of frames closes without a jump, at any steady speed', function()
+	local parade = newParade(25)
+	parade:add(1, BOT, 1.4)
+	parade:run(260)
+	local walk = parade.poses.walk[BOT]
+	-- At 1.4 of 2 elmos per frame the bot takes 0.7 steps per frame: a cycle lasts 25 / 0.7 frames.
+	near(walk.stride, 50, 1.5, 'elmos per cycle: the same at a lower speed')
+	local first, last, second = toe(parade.poses, walk, 0, 2), toe(parade.poses, walk, walk.frames - 1, 2), toe(parade.poses, walk, 1, 2)
+	near(math.abs(first - last), math.abs(second - first), 0.5 * math.abs(second - first) + 1e-3, 'the step from the last frame to the first is like the step after it')
+end)
+
+test('a type without a walk of its own is looked at once', function()
+	local parade = newParade(24)
+	parade:add(1, ROLLER, 2)
+	parade:add(2, ROLLER, 2)
+	parade:run(200)
+	eq(parade.poses.walk[ROLLER], false, 'no piece moved')
+	eq(parade.poses:pick(ROLLER, 1), 0, 'the pose of the model file')
+	eq(next(parade.poses.walkers), nil, 'units that wait')
+	eq(parade.poses.take, nil, 'no second look')
+end)
+
+test('a walk is read only from a steady walk without a fight', function()
+	local parade = newParade(24)
+	local bot = parade:add(1, BOT, 0.5)
+	parade:run(200)
+	eq(parade.poses.walk[BOT], nil, 'too slow to read')
+	bot.speed = 2
+	parade:run(60)
+	bot.speed = 0.2 -- it stops in the middle of the reading
+	parade:run(120)
+	eq(parade.poses.walk[BOT], nil, 'it stopped while it was read')
+	bot.speed, bot.aiming = 2, true
+	parade:run(200)
+	eq(parade.poses.walk[BOT], nil, 'it walks with its gun turned')
+	bot.aiming = false
+	parade:run(200)
+	eq(parade.poses.walk[BOT] and parade.poses.walk[BOT].frames, 12, 'a steady walk at last')
+
+	parade = newParade(24)
+	parade:add(7, BOT, 2)
+	parade:run(45)
+	parade.poses:remove(7) -- it died while it was read
+	parade.units[7] = nil
+	parade:run(200)
+	eq(parade.poses.walk[BOT], nil, 'nothing kept of a unit that is gone')
+end)
+
 --------------------------------------------------------------------------------
 print('trees, rocks and wrecks over time')
 --------------------------------------------------------------------------------
@@ -1042,12 +1309,16 @@ local function newForest()
 		read = function(id)
 			local found = forest.live[id]
 			if found then
-				return found.def, found.x, found.y, 0, 0
+				return found.def, found.x, found.y, 0, 0, 0, found.lean, 1, 0
 			end
 		end,
-		put = function(id, def, x, y)
+		-- A feature on its way under the ground does not lie anywhere.
+		settled = function(_, y)
+			return y >= 0
+		end,
+		put = function(id, def, x, y, _, _, _, lean)
 			assert(not forest.picture[id], 'feature ' .. id .. ' is put into the picture twice')
-			forest.picture[id] = def .. ' at ' .. x .. ' ' .. y
+			forest.picture[id] = def .. ' at ' .. x .. ' ' .. y .. ((lean or 0) ~= 0 and ' leaning ' .. lean or '')
 		end,
 		take = function(id)
 			assert(forest.picture[id], 'feature ' .. id .. ' is taken out of the picture and was not in it')
@@ -1117,13 +1388,24 @@ test('a wreck that fell from the sky is shown where it came to rest', function()
 	local forest = newForest()
 	forest:make(100, 4, 'plane wreck', 60, 300)
 	forest:make(110, 5, 'plane wreck', 80, 300)
-	forest.live[4].y, forest.live[5].y = 0, 0 -- both fell to the ground
+	forest.live[4].y, forest.live[5].y = 0, 0 -- both fell to the ground,
+	forest.live[4].lean, forest.live[5].lean = 0.3, 0.4 -- on a slope
 	forest:remove(400, 4)
 	forest:rewind()
 	forest.features:show(50)
 	forest.features:show(250)
-	eq(forest.picture[4], 'plane wreck at 60 0', 'the wreck that is gone now')
-	eq(forest.picture[5], 'plane wreck at 80 0', 'the wreck that still lies there')
+	eq(forest.picture[4], 'plane wreck at 60 0 leaning 0.3', 'the wreck that is gone now')
+	eq(forest.picture[5], 'plane wreck at 80 0 leaning 0.4', 'the wreck that still lies there')
+end)
+
+test('a felled tree that sank into the ground is shown where it fell, not under the ground', function()
+	local forest = newForest()
+	forest:make(100, 8, 'felled pine', 40, 0)
+	forest.live[8].y = -30 -- the game lets it sink before it takes it away
+	forest:remove(160, 8)
+	forest:rewind()
+	forest.features:show(130)
+	eq(forest.picture[8], 'felled pine at 40 0', 'the tree while it fell')
 end)
 
 test('what happens in the live game during a rewind waits for the next rewind', function()
@@ -1178,7 +1460,9 @@ local PINE, ROCK, OAK = 1, 2, 4 -- features; the card keeps their types as negat
 ---   shader that does not compile }
 local function newCard(game)
 	game = game or {}
-	local card = { models = {}, shadersOn = 0, quads = {}, quadsAt = {}, copiesAt = {}, copies = 0, echoes = {} }
+	-- deferred: the game draws its models a first time for their surfaces, so the widget is called
+	-- between the ground and the units
+	local card = { models = {}, shadersOn = 0, quads = {}, quadsAt = {}, copiesAt = {}, copies = 0, echoes = {}, barSize = 1, deferred = true, wipes = {} }
 
 	local function delete(object)
 		for name, value in pairs(object) do
@@ -1191,8 +1475,9 @@ local function newCard(game)
 	local function newBuffer(kind)
 		local buffer = { room = 0, width = 0, values = {}, defs = {} }
 		function buffer:Define(count, layout)
-			self.room, self.width = count, 0
+			self.room, self.width, self.slots = count, 0, {}
 			for i = 1, #layout do
+				self.slots[layout[i].id] = true
 				-- A field of a storage buffer is that many vec4.
 				self.width = self.width + layout[i].size * (kind == 'SHADER_STORAGE_BUFFER' and 4 or 1)
 			end
@@ -1221,7 +1506,11 @@ local function newCard(game)
 			end
 		end
 		buffer.InstanceDataFromUnitDefIDs, buffer.InstanceDataFromFeatureDefIDs = fill(1), fill(-1)
-		buffer.ModelsVBO, buffer.BindBufferRange = function() end, function() end
+		-- The engine's buffer of all models has the attribute slots 0 to 5, and 15.
+		function buffer:ModelsVBO()
+			self.slots = { [0] = true, true, true, true, true, true, [15] = true }
+		end
+		buffer.BindBufferRange = function() end
 		buffer.Delete = delete
 		return buffer
 	end
@@ -1233,8 +1522,16 @@ local function newCard(game)
 				error(string.format('[LuaVAOImpl::DrawCheck]: Requested number of instances %d with offset 0 exceeds buffer size %d', count, self.instances.room))
 			end
 		end
-		array.AttachVertexBuffer, array.AttachIndexBuffer = function() end, function() end
+		array.AttachIndexBuffer = function() end
+		function array:AttachVertexBuffer(buffer)
+			self.vertices = buffer
+		end
 		function array:AttachInstanceBuffer(buffer)
+			for slot in pairs(buffer.slots) do
+				if self.vertices.slots[slot] then
+					error(string.format('[LuaVAOImpl::AttachBufferImpl] Vertex and Instance LuaVBO have defined a duplicate attribute [%d]', slot))
+				end
+			end
 			self.instances = buffer
 		end
 		local function add(sign)
@@ -1256,13 +1553,21 @@ local function newCard(game)
 		function array:ClearSubmission()
 			self.commands = {}
 		end
+		-- x of an up direction, from the number that holds x and z.
+		local function lean(both)
+			return math.floor((math.floor(both / 4096) / 4095 * 2 - 1) * 100 + 0.5) / 100
+		end
 		-- Command i draws its model with instance i.
 		function array:Submit()
 			local buffer = self.instances
 			for i = 1, #self.commands do
 				assert(buffer.defs[i] == self.commands[i], 'instance ' .. i .. ' has the piece data of another model')
 				local at = (i - 1) * buffer.width
-				card.models[#card.models + 1] = { def = self.commands[i], x = buffer.values[at + 1], size = buffer.values[at + 12], plate = buffer.values[at + 29], shader = card.shader }
+				card.models[#card.models + 1] = {
+					def = self.commands[i], x = buffer.values[at + 1], size = buffer.values[at + 12], plate = buffer.values[at + 29], shader = card.shader,
+					pose = buffer.values[at + 34], walked = buffer.values[at + 35], top = buffer.values[at + 16] % 1 * 2048,
+					leanA = lean(buffer.values[at + 33]), leanB = lean(buffer.values[at + 36]),
+				}
 			end
 		end
 		-- Flat quads: how many of them each shader drew in the frame, and what the screen was then.
@@ -1306,6 +1611,14 @@ local function newCard(game)
 		CopyToTexture = function()
 			card.copies = card.copies + 1
 		end,
+		-- A wipe: a copy of the screen is put back, on the whole screen or only where the game drew
+		-- the shape of a planned building.
+		StencilTest = function(on)
+			card.masked = on
+		end,
+		TexRect = function()
+			card.wipes[#card.wipes + 1] = (card.masked and 'shapes' or 'all') .. ' after ' .. card.copies .. ' copies'
+		end,
 		Texture = function() return true end,
 		Clear = function(bits)
 			if bits == 'DEPTH_BUFFER_BIT' then
@@ -1331,7 +1644,7 @@ local function newCard(game)
 	local textures = { tex1 = 'arm_color.dds', tex2 = 'arm_other.dds' }
 	UnitDefs = {
 		[TRUCK] = { height = 20, radius = 20, customParams = {}, model = { textures = textures } },
-		[JEEP] = { height = 10, radius = 10, customParams = {}, model = { textures = textures } },
+		[JEEP] = { height = 10, radius = 10, customParams = {}, model = { textures = textures, maxy = 12 } },
 		[BOAT] = {
 			height = 15, radius = 30, model = { textures = { tex1 = 'ship_color.dds', tex2 = 'ship_other.dds' } },
 			customParams = { buildinggrounddecaltype = 'decals/Boat_aoplane.dds', buildinggrounddecalsizex = '5', buildinggrounddecalsizey = '4', usebuildinggrounddecal = 'true' },
@@ -1358,6 +1671,7 @@ local function newCard(game)
 				return { 48, 32, 0.66, 0.1, 0.2, 0.3, 0.4 }
 			end
 		end,
+		bars = game.look and { geometry = 'bars', fragment = 'bars', defines = '', texture = 'bars.tga', scale = function() return 1.2 end } or nil,
 		look = game.look and {
 			fragment = { unit = 'units', feature = 'features', tree = 'trees' },
 			material = function() return { key = 'metal', options = 1179, displacement = 0, 'normal', 'wreck', 'wreck', 'wreck' } end,
@@ -1388,18 +1702,25 @@ local function newCard(game)
 	--- @return table, table the type of the model drawn at each x: in the picture, in the shadow map
 	function card:frame()
 		local stage = self.stage
-		self.models, self.wipedAt, self.quads, self.copiesAt, self.copies = {}, nil, {}, {}, 0
+		self.models, self.wipedAt, self.quads, self.copiesAt, self.copies, self.wipes = {}, nil, {}, {}, 0, {}
 		stage:drawShadows(100)
 		local shadows, sizes = places(self.models)
 		assert(self.shadersOn == 0, 'a shader is left on after the shadow pass')
 		self.models, self.sizes = {}, sizes
 		stage:beforeDecals()
 		stage:copyWorld()
-		stage:restoreWorld()
-		stage:drawUnits(100)
+		if self.deferred then
+			stage:copyWorldLate()
+		end
+		-- The engine calls twice per frame where the stage draws: under the water and over it.
+		for _ = 1, 2 do
+			if stage:restoreWorld() then
+				stage:drawUnits(100)
+			end
+		end
 		stage:copyScene()
 		stage:restoreScene()
-		stage:drawEffects(100)
+		stage:drawEffects(100, self.barSize, true)
 		assert(self.shadersOn == 0, 'a shader is left on after the frame')
 		return places(self.models), shadows
 	end
@@ -1542,6 +1863,53 @@ test('a seek keeps the features, the end of the rewind takes them away', functio
 	eq(shadows[20], JEEP, 'the unit stays until the stage is cleared')
 end)
 
+test('the bars over the units are the game\'s own, and are there only when the game shows bars', function()
+	local card = newCard({ look = true })
+	card:unit(1)
+	card:unit(2)
+	card:unit(3, BOAT)
+	card.stage.unit(32768 + 5, BOAT, 0, 1, 1, 400, 0, 0, 0, 100, 400, 0, 0, 0, 100) -- a plan has no bar
+	card:frame()
+	eq(card.quads['Game Rewind bars as the game'], 6, 'a bar for the health and one for the construction of each unit')
+	eq(card.quads['Game Rewind bars'], nil, 'none of the plain bars')
+
+	card.barSize = nil -- the player has the game's bars off
+	card:frame()
+	eq(card.quads['Game Rewind bars as the game'], nil, 'no bars')
+
+	card = newCard({ look = true, broken = 'Game Rewind bars as the game' })
+	card:unit(1)
+	card:frame()
+	eq(card.quads['Game Rewind bars'], 1, 'the plain bar when the game\'s bar shader does not fit')
+	eq(#card.echoes, 1, 'lines for the player')
+
+	card = newCard()
+	card:unit(1)
+	card:frame()
+	eq(card.quads['Game Rewind bars'], 1, 'the plain bar in a game without a bar shader')
+end)
+
+test('a unit whose type has a walk goes on with its steps from one move to the next', function()
+	local card = newCard()
+	card.stage.poses.walk[TRUCK] = { first = 2, frames = 4, pieces = 1, stride = 10 }
+	local function drawn()
+		card:frame()
+		return card.models[1]
+	end
+	card.stage.unit(1, TRUCK, 0, 1, 1, 0, 0, 0, 0, 100, 30, 0, 40, 0, 130, false, 0, 0, 0, 0, 75)
+	eq(drawn().pose, -2, 'the pose is the first frame of the walk, told as a walk')
+	eq(drawn().walked, 75, 'elmos walked before this move, as the view tells them')
+
+	card.stage.unit(2, JEEP, 0, 1, 1, 500, 0, 0, 0, 100, 530, 0, 40, 0, 130)
+	card:frame()
+	for i = 1, #card.models do
+		if card.models[i].def == JEEP then
+			eq(card.models[i].pose, 0, 'a type without a walk keeps the pose of its model file')
+			eq(card.models[i].top, 12, 'the build look goes by the height of the model, not by the height the type claims')
+		end
+	end
+end)
+
 test('a planned building is drawn see-through, without a shadow, a plate or an icon', function()
 	local card = newCard()
 	local PLAN = 32768 + 5 -- an ID no unit has
@@ -1579,18 +1947,23 @@ test('the plates of live buildings go out of the ground, the recorded buildings 
 
 	card.stage:livePlateGone(70) -- it died in the live game
 	card.stage:livePlate(72, 990, 0, 0, 0, 80, 64)
-	card.stage:feature(9, ROCK, 700, 0, 0, 0, 1)
+	card.stage:feature(9, ROCK, 700, 0, 0, 0, 1, 0, 0.6, 0.8, 0) -- it lies on a slope
 	card.stage:feature(10, PINE, 710, 0, 0, 0, 1)
+	card.stage.unit(4, TRUCK, 0, 1, 1, 800, 0, 0, 0, 100, 800, 0, 0, 0, 100, false, 0.25, 0, 0.5, 0) -- a truck that drives onto a ramp
 	card:frame()
 	eq(card.quadsAt['Game Rewind ground'], '950 990', 'where the plates of the live game are painted over')
 	for i = 1, #card.models do
 		local model = card.models[i]
 		if model.def < 0 then
 			eq(model.plate, model.def == -ROCK and 48 or 0, 'the width of the plate under the feature at x = ' .. model.x)
+			eq(model.leanA, model.def == -ROCK and 0.6 or 0, 'how far the feature at x = ' .. model.x .. ' leans, by the up direction the game gave')
+		elseif model.x == 800 then
+			eq(model.leanA .. ' to ' .. model.leanB, '0.25 to 0.5', 'the lean of the truck at the start and at the end of its move')
 		end
 	end
 	card.stage:featureGone(9)
 	card.stage:featureGone(10)
+	card.stage.unitGone(4)
 	card.stage:livePlateGone(72)
 	card:frame()
 	eq(card.quadsAt['Game Rewind ground'], '950', 'the plate that is left')
@@ -1598,7 +1971,21 @@ test('the plates of live buildings go out of the ground, the recorded buildings 
 	card.stage:clearLivePlates()
 	card:frame()
 	eq(card.quads['Game Rewind ground'], nil, 'nothing to paint over')
-	eq(card.copies, 4, 'no copy of the bare ground without a plate to paint over')
+	eq(card.copies, 6, 'no copy of the bare ground without a plate to paint over')
+end)
+
+test('the live world is wiped with the latest picture of the ground, and the shapes the game drew on it with an earlier one', function()
+	local card = newCard()
+	card:unit(1)
+	card:frame()
+	eq(#card.models, 1, 'the unit is drawn once in a frame')
+	-- Copies: ground before the other widgets (2), ground after them, with the grass (2), the scene (2).
+	eq(table.concat(card.wipes, ', '), 'all after 4 copies, shapes after 4 copies, all after 6 copies', 'what is put back, and when')
+
+	card.deferred = false -- a game that draws its models once: there is no later call before the units
+	card:frame()
+	eq(#card.models, 1, 'the unit is drawn')
+	eq(table.concat(card.wipes, ', '), 'all after 2 copies, all after 4 copies', 'the early picture of the ground has to do')
 end)
 
 --------------------------------------------------------------------------------
@@ -1648,6 +2035,7 @@ local function newEngine()
 	Spring.GetUnitHealth = unit(function() return 100, 100, 0, 0, 1 end)
 	Spring.GetUnitPosition = unit(function(found) return found.x, 0, found.z end)
 	Spring.GetUnitHeading = unit(function() return EAST end)
+	Spring.GetUnitDirection = unit(function() return 1, 0, 0, 0, 0, -1, 0, 1, 0 end)
 	Spring.GetUnitIsActive = function() return false end
 	Spring.GetSelectedUnits = function() return engine.selected end
 	Spring.SelectUnitArray = function(list)
@@ -1663,6 +2051,7 @@ local function newEngine()
 	Spring.GetFeaturePosition = feature(function(found) return found.x, 0, 0 end)
 	Spring.GetFeatureHeading = function() return 0 end
 	Spring.GetFeatureTeam = function() return 0 end
+	Spring.GetFeatureDirection = function() return 0, 0, 1, 1, 0, 0, 0, 1, 0 end
 	Game = { maxUnits = 32000, gameSpeed = 30, gravity = 100, mapSizeX = 8192, mapSizeZ = 8192 }
 	WeaponDefs, WG = {}, {}
 	-- The game's interface to the builders' queues: the test plans and cancels buildings through it.
@@ -1766,8 +2155,10 @@ local function newEngine()
 		end
 		called:DrawPreDecals()
 		called:DrawWorldPreUnit()
-		called:DrawOpaqueUnitsLua(true, false, false)
-		called:DrawOpaqueUnitsLua(false, false, false)
+		called:DrawUnitsPostDeferred()
+		called:DrawAlphaUnitsLua(false, false) -- under the water
+		called:DrawAlphaUnitsLua(true, false) -- the mirror picture in the water
+		called:DrawAlphaUnitsLua(false, false) -- over the water
 		called:DrawWorldPreParticles(true, false, false, false)
 		called:DrawScreenEffects()
 		assert(card.shadersOn == 0, 'a shader is left on after the frame')
@@ -1799,6 +2190,10 @@ test('a rewind draws the recorded units and the trees, with their shadows, the l
 	eq(shadows, 5, 'three units and two trees cast a shadow')
 	eq(picture, 5, 'three units and two trees in the picture')
 	near(engine.sizes[2100], 0.9 + 0.2 * 0.05, 1e-9, 'tree 5 has the size the game gives it by its ID')
+	eq(engine.card.quads['Game Rewind bars'], nil, 'no bars over the units while the game shows none')
+	WG.healthbars = { getScale = function() return 1 end, getVariableSizes = function() return true end }
+	engine:draw()
+	eq(engine.card.quads['Game Rewind bars'], 3, 'a bar per unit when the game shows bars')
 
 	eq(engine.widget:KeyPress(27, {}, false), true, 'escape is taken')
 	shadows, picture = engine:draw()

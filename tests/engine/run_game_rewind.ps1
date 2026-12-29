@@ -17,6 +17,7 @@ param(
 	[int]$Height = 720,
 	[int]$TimeoutSeconds = 360,
 	[string]$Data = "$env:LOCALAPPDATA\modlobby\data",
+	[string[]]$Maps = @("$env:LOCALAPPDATA\modlobby\data\maps", "$env:LOCALAPPDATA\Programs\Beyond-All-Reason\data\maps"),
 	[string]$Engine = "$env:LOCALAPPDATA\modlobby\data\engine\2026.09.03",
 	[string]$Work = "$env:TEMP\game_rewind_run"
 )
@@ -47,7 +48,8 @@ foreach ($versions in Get-ChildItem "$Data\rapid\*\byar\versions.gz") {
 	if ($line) { $package = ($line -split ',')[1] }
 }
 if (-not $package -or -not (Test-Path "$Data\packages\$package.sdp")) { throw "No local package for '$game'" }
-if (-not (Test-Path "$Data\maps\$map")) { throw "No local map '$map'" }
+$mapFile = $Maps | ForEach-Object { Join-Path $_ $map } | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $mapFile) { throw "No local map '$map'" }
 
 $widget = "$Work\LuaUI\Widgets\gui_game_rewind"
 New-Item -ItemType Directory -Force "$Work\packages", "$Work\maps", "$widget\include", "$Work\LuaUI\Config" | Out-Null
@@ -57,7 +59,7 @@ if (-not (Test-Path "$Work\pool")) {
 Get-ChildItem "$Work\packages" -Filter *.sdp | Where-Object Name -ne "$package.sdp" | Remove-Item -Force
 Get-ChildItem "$Work\maps" | Where-Object Name -ne $map | Remove-Item -Force
 if (-not (Test-Path "$Work\packages\$package.sdp")) { Copy-Item "$Data\packages\$package.sdp" "$Work\packages\" }
-if (-not (Test-Path "$Work\maps\$map")) { Copy-Item "$Data\maps\$map" "$Work\maps\" }
+if (-not (Test-Path "$Work\maps\$map")) { Copy-Item $mapFile "$Work\maps\" }
 Get-ChildItem "$Work\LuaUI\Widgets" -Filter *.png | Remove-Item -Force
 Copy-Item -Force "$repo\Widgets\gui_game_rewind\include\*.lua" "$widget\include"
 $probe = "local PROBE = { seconds = $Seconds, pictures = $((-not $Headless).ToString().ToLower()), playerView = $($PlayerView.ToString().ToLower()) }`n" + (Get-Content -Raw "$PSScriptRoot\game_rewind_probe.lua")
