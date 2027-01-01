@@ -206,7 +206,7 @@ Spring = {
     if not resources then return nil end
     return resources[1], resources[2], resources[3]
   end,
-  GetFeatureResurrect = function() return nil end,
+  GetFeatureResurrect = function(featureID) return state.featureResurrect and state.featureResurrect[featureID] end,
   GetFeaturesInCylinder = function() return state.features or {} end,
   GetGameFrame = function() return state.gameFrame or 100 end,
   GetMyTeamID = function() return 1 end,
@@ -381,7 +381,7 @@ local function resetScenario()
   state.teamResources.metal, state.teamResources.energy = nil, nil
   state.commands, state.health, state.positions = {}, {}, {}
   state.buildTargets, state.unitsInCylinder, state.teamUnitsByDefs = nil, nil, {}
-  state.features, state.featureResources, state.featureHealth = nil, {}, nil
+  state.features, state.featureResources, state.featureHealth, state.featureResurrect = nil, {}, nil, nil
   state.openSpots = nil
   UnitDefs[20] = nil
 end

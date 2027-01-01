@@ -1226,6 +1226,21 @@ test('an idle builder reclaims the weakest wreck that gives what is short', func
   resetScenario()
 end)
 
+test('the wreck of an evolved commander is left to resurrect', function()
+  UnitDefs[7] = unitDef({name = 'armcomlvl5', customParams = {iscommander = '1'}})
+  scenario.wreck()
+  state.featureResurrect = {[9002] = 'armstump', [9003] = 'armcomlvl5'}
+
+  local orders = runFrame(60)
+  assertTrue(#orders > 0, 'a reclaim is ordered')
+  for _, order in ipairs(orders) do
+    assertEqual(order.params[4], Game.maxUnits + 9002, 'the other metal-and-energy wreck')
+  end
+
+  UnitDefs[7] = nil
+  resetScenario()
+end)
+
 test('a builder finishes the further-along frame of the same building next to its own', function()
   scenario.neighbour()
 

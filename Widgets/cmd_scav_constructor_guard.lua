@@ -108,7 +108,9 @@ local function isAllowedReclaim(featureID, ctrl)
 	local def = FeatureDefs[GetFeatureDefID(featureID)]
 	if not def or not def.reclaimable or not (ctrl or def.autoreclaim) then return false end
 	local _, _, resurrectProgress = GetFeatureHealth(featureID)
-	return resurrectProgress == 0 and protectedDefOf(featureID) == nil
+	local commanderGuard = WG['commander_wreck_guard']
+	return resurrectProgress == 0 and protectedDefOf(featureID) == nil and
+		not (commanderGuard and commanderGuard.isProtectedFeature(featureID))
 end
 
 local function nearestAllowedFeature(unitID, x, z, radius, ctrl)

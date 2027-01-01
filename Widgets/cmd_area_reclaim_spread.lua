@@ -295,10 +295,11 @@ local function areaAllows(fid, block)
 	return def and def.reclaimable and (block.areaCtrl or def.autoreclaim)
 end
 
--- Scav Constructor Guard keeps some wrecks for resurrection
+-- Scav Constructor Guard and Commander Wreck Guard keep some wrecks for resurrection
 local function isGuarded(fid)
-	local guard = WG['scav_constructor_guard']
-	return guard ~= nil and guard.isProtectedFeature(fid)
+	local scavGuard, commanderGuard = WG['scav_constructor_guard'], WG['commander_wreck_guard']
+	return scavGuard ~= nil and scavGuard.isProtectedFeature(fid) or
+		commanderGuard ~= nil and commanderGuard.isProtectedFeature(fid)
 end
 
 local function candidatesFor(unit, block, cache)

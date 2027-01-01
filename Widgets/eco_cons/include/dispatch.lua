@@ -21,7 +21,6 @@ local CLEAR_MAX_HEALTH = 81        -- a wreck with less health left is weak
 -- Units injected by game tweaks have no stable def name, so they are matched by display name.
 local BASE_BUILDER_NAME = 'Base Builder'
 local BASE_BUILDER_CLEAR_CHANCE = 0.6
-local PROTECTED_RESURRECT = {armcom = true, legcom = true, corcom = true} -- commander wrecks are left to resurrect
 
 -- A builder whose share of a target's build power is below `share` moves on once the target is done
 -- within `seconds` times the time it takes the builder to travel 45 elmos.
@@ -38,11 +37,23 @@ local NO_UNITS = {}
 local Dispatch = {}
 Dispatch.__index = Dispatch
 
+-- The names of all commanders, evolved and scavenger ones too: their wrecks are left to resurrect.
+local function commanderNames(unitDefs)
+  local names = {}
+  for _, unitDef in pairs(unitDefs) do
+    local customParams = unitDef.customParams or {}
+    if customParams.iscommander or customParams.isscavcommander then
+      names[unitDef.name] = true
+    end
+  end
+  return names
+end
+
 -- engine: Spring. context: {teamId, unitDefs, maxUnits, defs (Defs.build), queues, orders,
 -- forwarded (SetList of targets a builder was skipped ahead from), isInBuildRange(builderId, unitId),
 -- allowOrder(builderId, frame, waitFrames), isLogged(unitId), log(...)}.
 function Dispatch.new(engine, context)
-  return setmetatable({engine = engine, context = context}, Dispatch)
+  return setmetatable({engine = engine, context = context, isCommander = commanderNames(context.unitDefs)}, Dispatch)
 end
 
 -- What the candidate is worth to the needs: each eco type's need times the def's score for it.
@@ -100,7 +111,7 @@ function Dispatch:wrecksAround(x, z, radius)
   local engine = self.engine
   local wrecks = {metalenergy = {}, metal = {}, energy = {}, all = {}}
   for _, featureId in ipairs(engine.GetFeaturesInCylinder(x, z, radius)) do
-    if not PROTECTED_RESURRECT[engine.GetFeatureResurrect(featureId)] then
+    if not self.isCommander[engine.GetFeatureResurrect(featureId)] then
       local metal, _, energy = engine.GetFeatureResources(featureId)
       table.insert(wrecks.all, featureId)
       if metal > 0 and energy > 0 then

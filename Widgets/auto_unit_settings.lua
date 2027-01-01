@@ -42,6 +42,12 @@ local resurrectorDefIds = {}
 local areaReclaimParams = {}
 local waitReclaimUnits = {}
 
+-- Area watches: every idle unit of a type works on an area, also the units made later.
+local WATCH_FRAMES = 15
+local MAX_ENEMIES = 5 -- queued at once; the order of the rest may have changed by then
+local watchByDef = {} -- unitDefID -> {kind = 'repair' or 'reclaim_enemies', area = {x, y, z, radius}}
+local newUnits = {} -- of a watched type: these start at once, whatever their factory ordered
+
 -- Command recording feature
 local CMD_TYPE_RECORD = 28344
 local CMD_TYPE_RECORD_DESCRIPTION = {
@@ -144,6 +150,155 @@ local function isReclaimerUnit(def)
 	return isReclaimer
 end
 
+local function isIdle(commands, unitId)
+	return #commands == 0 or
+		(#commands == 1 and commands[1].id == CMD.MOVE and select(4, Spring.GetUnitVelocity(unitId)) < 0.02)
+end
+
+-- The last area order of this kind that one of the units has in its queue.
+local function queuedArea(unitIds, cmdId)
+	local area
+	for i = 1, #unitIds do
+		for _, command in ipairs(Spring.GetUnitCommands(unitIds[i], 20)) do
+			if command.id == cmdId and #command.params == 4 then
+				area = command.params
+			end
+		end
+		if area then
+			return area
+		end
+	end
+end
+
+-- Takes the repair of this area out of the queues of a type, with the engine's pick from it.
+local function dropAreaRepair(unitDefID, area)
+	for _, unitId in ipairs(Spring.GetTeamUnitsByDefs(myTeamId, unitDefID)) do
+		local tags, hasArea = {}, false
+		for _, command in ipairs(Spring.GetUnitCommands(unitId, 20)) do
+			local params = command.params
+			local isArea = #params == 4 and params[1] == area[1] and params[3] == area[3]
+			local isPick = #params == 5 and params[2] == area[1] and params[4] == area[3]
+			if command.id == CMD.REPAIR and (isArea or isPick) then
+				table.insert(tags, 1, command.tag)
+				hasArea = hasArea or isArea
+			end
+		end
+		if hasArea then
+			Spring.GiveOrderToUnit(unitId, CMD.REMOVE, tags, 0)
+		end
+	end
+end
+
+-- Turns the area repair of the selection into a watch for its unit types; nothing selected ends all of this kind.
+local function startWatch(kind)
+	local selected = Spring.GetSelectedUnits()
+	if #selected == 0 then
+		for unitDefID, watch in pairs(watchByDef) do
+			if watch.kind == kind then
+				watchByDef[unitDefID] = nil
+			end
+		end
+		return false
+	end
+
+	local area = queuedArea(selected, CMD.REPAIR)
+	if not area then
+		return false
+	end
+	local isDone = {}
+	for _, unitId in ipairs(selected) do
+		local unitDefID = Spring.GetUnitDefID(unitId)
+		local def = UnitDefs[unitDefID]
+		local canWork = kind == 'repair' and def.canRepair or kind == 'reclaim_enemies' and def.canReclaim
+		if canWork and not def.isFactory and not isDone[unitDefID] then
+			isDone[unitDefID] = true
+			local old = watchByDef[unitDefID]
+			watchByDef[unitDefID] = {kind = kind, area = area}
+			if old and (old.area[1] ~= area[1] or old.area[3] ~= area[3]) then
+				dropAreaRepair(unitDefID, old.area)
+			end
+			if kind == 'reclaim_enemies' then
+				dropAreaRepair(unitDefID, area)
+			end
+		end
+	end
+	return next(isDone) ~= nil
+end
+
+-- The enemy units in an area that can be reclaimed, those that take the least build power first.
+local function enemiesByReclaimTime(area)
+	local enemies = {}
+	for _, unitId in ipairs(Spring.GetUnitsInCylinder(area[1], area[3], area[4], Spring.ENEMY_UNITS)) do
+		local def = UnitDefs[Spring.GetUnitDefID(unitId)]
+		if def and def.reclaimable and not def.canFly and not Spring.GetUnitNeutral(unitId) then
+			local x, _, z = Spring.GetUnitPosition(unitId)
+			local health, maxHealth = Spring.GetUnitHealth(unitId) -- nil for a unit that is only on radar
+			local work = def.buildTime * (health and health / maxHealth or 1)
+			table.insert(enemies, {id = unitId, x = x, z = z, radius = Spring.GetUnitRadius(unitId) or 0, work = work})
+		end
+	end
+	table.sort(enemies, function(a, b)
+		if a.work ~= b.work then
+			return a.work < b.work
+		end
+		return a.id < b.id
+	end)
+	return enemies
+end
+
+local function reclaimEnemies(unitId, def, area, enemies)
+	local unitX, _, unitZ = Spring.GetUnitPosition(unitId)
+	local orders = {{CMD.REPEAT, {0}, 0}}
+	for _, enemy in ipairs(enemies) do
+		local isInReach = (enemy.x - unitX) ^ 2 + (enemy.z - unitZ) ^ 2 <= (def.buildDistance + enemy.radius) ^ 2
+		if def.canMove or isInReach then
+			-- with the area behind the target, the engine gives up a unit that leaves it
+			table.insert(orders, {CMD.RECLAIM, {enemy.id, area[1], area[2], area[3], area[4]}, #orders > 1 and {'shift'} or 0})
+		end
+		if #orders > MAX_ENEMIES then
+			break
+		end
+	end
+	if #orders > 1 then
+		Spring.GiveOrderArrayToUnit(unitId, orders)
+	end
+end
+
+local function runWatches()
+	for unitDefID, watch in pairs(watchByDef) do
+		local def = UnitDefs[unitDefID]
+		local enemies
+		for _, unitId in ipairs(Spring.GetTeamUnitsByDefs(myTeamId, unitDefID)) do
+			local commands = Spring.GetUnitCommands(unitId, 2)
+			-- a turret with nothing to do has the standing FIGHT order of the game
+			local isFree = newUnits[unitId] or isIdle(commands, unitId) or (not def.canMove and commands[1].id == CMD.FIGHT)
+			if isFree and watch.kind == 'repair' then
+				Spring.GiveOrderToUnit(unitId, CMD.REPEAT, {1}, 0)
+				Spring.GiveOrderToUnit(unitId, CMD.REPAIR, watch.area, 0)
+			elseif isFree then
+				enemies = enemies or enemiesByReclaimTime(watch.area)
+				reclaimEnemies(unitId, def, watch.area, enemies)
+			end
+		end
+	end
+	newUnits = {}
+end
+
+-- The Alt+E area for one unit. Commander Wreck Guard leaves commander wrecks out of it; an area with
+-- nothing else gives no orders.
+local function orderAreaReclaim(unitId, hasQueue)
+	local guard = WG['commander_wreck_guard']
+	local orders = guard and guard.areaOrders(unitId, areaReclaimParams)
+	if not orders then
+		Spring.GiveOrderToUnit(unitId, CMD.RECLAIM, areaReclaimParams, 0)
+	elseif #orders > 0 then
+		if hasQueue then
+			Spring.GiveOrderToUnit(unitId, CMD.STOP, {}, 0)
+		end
+		Spring.GiveOrderArrayToUnit(unitId, orders)
+	end
+end
+
 function widget:Initialize()
 	myTeamId = Spring.GetMyTeamID()
 	isFactoryDefIds = {}
@@ -151,6 +306,8 @@ function widget:Initialize()
 	resurrectorDefIds = {}
 	areaReclaimParams = {}
 	waitReclaimUnits = {}
+	watchByDef = {}
+	newUnits = {}
 	RECORDING_ENABLED = {}
 	RECORDED_COMMANDS = {}
 	PENDING_APPLICATIONS = {}
@@ -214,6 +371,10 @@ function widget:UnitFinished(unitID, unitDefID, unitTeam)
 	local currentFrame = Spring.GetGameFrame()
 	PENDING_APPLICATIONS[unitID] = {frame = currentFrame + 2, unitDefID = unitDefID}
 
+	if watchByDef[unitDefID] then
+		newUnits[unitID] = true
+	end
+
 	-- log('created', UnitIdUnitDef(unitID).translatedHumanName, unitID)
 
 	local def = UnitDefs[unitDefID]
@@ -251,7 +412,7 @@ function widget:UnitFinished(unitID, unitDefID, unitTeam)
 		end
 		-- log('Repeating 1', def.translatedHumanName)
 		Spring.GiveOrderArrayToUnitArray({unitID}, cmdTable)
-	elseif reclaimerDefIds[unitDefID] and #areaReclaimParams > 0 and isReclaimerUnit(def) then
+	elseif reclaimerDefIds[unitDefID] and #areaReclaimParams > 0 and not watchByDef[unitDefID] and isReclaimerUnit(def) then
 		-- log('setting repeat', def.translatedHumanName)
 		-- log('Repeating 2', def.translatedHumanName)
 		Spring.GiveOrderToUnit(unitID, CMD.REPEAT, {1}, 0)
@@ -310,6 +471,10 @@ function widget:GameFrame(gameFrame)
 		end
 	end
 
+	if gameFrame % WATCH_FRAMES == 0 and next(watchByDef) then
+		runWatches()
+	end
+
 	if gameFrame % 30 == 0 then
 		if #areaReclaimParams > 1 then
 			for unitId, _ in pairs(waitReclaimUnits) do
@@ -319,7 +484,7 @@ function widget:GameFrame(gameFrame)
 				else
 					if select(5, Spring.GetUnitHealth(unitId)) == 1 then
 						Spring.GiveOrderToUnit(unitId, CMD.STOP, {}, 0)
-						Spring.GiveOrderToUnit(unitId, CMD.RECLAIM, areaReclaimParams, {}, 0)
+						orderAreaReclaim(unitId, false)
 						waitReclaimUnits[unitId] = nil
 					-- log('Repeating 3', UnitIdUnitDef(unitId).translatedHumanName)
 					end
@@ -330,14 +495,11 @@ function widget:GameFrame(gameFrame)
 			for i = 1, #idleResurrectors do
 				local unitId = idleResurrectors[i]
 				local commands = Spring.GetUnitCommands(unitId, 2)
-				if
-					isReclaimerUnit(UnitDefs[Spring.GetUnitDefID(unitId)]) and
-						(#commands == 0 or
-							(#commands == 1 and commands[1].id == CMD.MOVE and select(4, Spring.GetUnitVelocity(unitId)) < 0.02))
-				 then
+				local unitDefID = Spring.GetUnitDefID(unitId)
+				if not watchByDef[unitDefID] and isReclaimerUnit(UnitDefs[unitDefID]) and isIdle(commands, unitId) then
 					-- log('Repeating 4', UnitIdUnitDef(unitId).translatedHumanName)
 					Spring.GiveOrderToUnit(unitId, CMD.REPEAT, {1}, 0)
-					Spring.GiveOrderToUnit(unitId, CMD.RECLAIM, areaReclaimParams, {})
+					orderAreaReclaim(unitId, #commands > 0)
 				-- log('ordering reclaim idle', unitId, areaReclaimParams[1], areaReclaimParams[2], areaReclaimParams[3], areaReclaimParams[4])
 				end
 			end
@@ -448,7 +610,13 @@ function widget:KeyPress(key, mods, isRepeat)
 			local cmd = commands[i]
 			if cmd.id == CMD.RECLAIM and #cmd.params == 4 then
 				areaReclaimParams = cmd.params
+				for _, selectedId in ipairs(selectedUnitIds) do
+					watchByDef[Spring.GetUnitDefID(selectedId)] = nil
+				end
 			end
 		end
+	elseif (key == KEYSYMS.R or key == KEYSYMS.W) and mods['alt'] and not mods['shift'] and not mods['ctrl'] and not isRepeat then
+		-- a used key is consumed, or the grid menu would act on it too
+		return startWatch(key == KEYSYMS.R and 'repair' or 'reclaim_enemies')
 	end
 end
