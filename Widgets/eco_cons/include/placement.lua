@@ -97,11 +97,11 @@ function Placement:batchSize(ecoType, unitDef, eco, drains)
   return math.max(1, math.min(PLACE_BATCH_MAX, affordable, math.ceil(shortfall / perBuilding)))
 end
 
--- How many more of the def the team may own. The engine starts none past maxThisUnit, frames included,
--- and counts each faction's and the scavengers' version on its own.
+-- How many more of the def the team may own. None is started past the limit, frames included, and each
+-- faction's and the scavengers' version counts on its own.
 function Placement:roomFor(unitDefID)
   local owned = self.engine.GetTeamUnitDefCount(self.context.teamId, unitDefID) or 0
-  return self.context.unitDefs[unitDefID].maxThisUnit - owned
+  return self.context.defs.unitLimit[unitDefID] - owned
 end
 
 -- True when the unit limit is all that keeps the team's builders from placing the family.

@@ -452,7 +452,7 @@ test('nothing is placed or suggested past a unit limit, and a full family gives 
   UnitDefs[10] = unitDef({buildOptions = {7, 12}, buildSpeed = 100, canAssist = true, isBuilder = true, name = 'armck'})
   -- three fusions with two holes, two wind turbines with one; the shortfall calls for five fusions
   local function place(limit, queue)
-    UnitDefs[7].maxThisUnit = limit
+    UnitDefs[7].customParams.maxthisunit = tostring(limit)
     initialize({110, 111}, {[110] = 10, [111] = 10, [701] = 7, [702] = 7, [703] = 7, [721] = 12, [722] = 12})
     state.teamUnitsByDefs = {701, 702, 703, 721, 722}
     for _, unitID in ipairs(state.teamUnitsByDefs) do
@@ -480,6 +480,8 @@ test('nothing is placed or suggested past a unit limit, and a full family gives 
   assertEqual(place(4, oneQueued), '', 'the last place is queued: nothing is ordered')
   assertEqual(#api.hints():list(), 0, 'nor suggested')
   assertEqual(place(3), '-12', 'at the limit: the next best family')
+  UnitDefs[7].maxThisUnit = 3
+  assertEqual(place(32000), '-12', "at the engine's own limit too")
 
   state.orders = nil
   state.lastOrder = nil

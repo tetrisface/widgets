@@ -167,6 +167,7 @@ function Defs.build(unitDefs, game, weaponDefNames)
     ecoType = {},                                  -- unitDefID -> eco type
     ofType = {power = {}, energy = {}, mMM = {}},  -- eco type -> {unitDefID...}
     score = {power = {}, energy = {}, mMM = {}},   -- eco type -> unitDefID -> score
+    unitLimit = {},                                -- unitDefID -> how many a team may own
     upgradableFrom = {},                           -- tech 1 extractors and geothermals
     upgradableTo = {},                             -- tech 2 extractors and geothermals
     familyDefIds = {},          -- family -> {unitDefID...}: a building in every faction's and the scavengers' version
@@ -180,6 +181,8 @@ function Defs.build(unitDefs, game, weaponDefNames)
     defs.score.power[unitDefID], defs.score.energy[unitDefID], defs.score.mMM[unitDefID] = scoresOf(unitDef, game)
 
     local customParams = unitDef.customParams or {}
+    -- the game enforces the def's own limit from customParams; maxThisUnit holds only the engine's
+    defs.unitLimit[unitDefID] = math.min(unitDef.maxThisUnit, tonumber(customParams.maxthisunit) or math.huge)
     if unitDef.extractsMetal > 0 or customParams.geothermal then
       if customParams.techlevel == '1' then
         defs.upgradableFrom[unitDefID] = true
