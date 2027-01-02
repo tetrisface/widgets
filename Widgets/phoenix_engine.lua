@@ -10,7 +10,6 @@ function widget:GetInfo()
 	}
 end
 
-VFS.Include('luaui/Headers/keysym.h.lua')
 local pipelinePolicy = VFS.Include('LuaUI/Widgets/phoenix_engine/include/pipeline_policy.lua')
 local replacementPolicy = VFS.Include('LuaUI/Widgets/phoenix_engine/include/replacement_policy.lua')
 
@@ -356,7 +355,6 @@ local visualIndicators = {}
 local givenBuildOrders = {} -- build orders given in the current pass: they reach the queues some frames later
 local ALT = {'alt'}
 local CMD_CACHE = {0, CMD_RECLAIM, CMD_OPT_SHIFT, 0}
-local F14_MODIFIER_ACTIVE = false
 
 -- Sequential execution tracking
 local RECLAIM_SEQUENTIAL_MODE = true -- Limit reclaim to the first blocked builds in the Phoenix queue
@@ -366,7 +364,7 @@ local function getReclaimPriority(unitDefID)
 	return reclaimPriorityOrder[unitDefID]
 end
 
-local function canReplaceUnit(existingUnitDefID, placingUnitDefID, mode, modifierActive)
+local function canReplaceUnit(existingUnitDefID, placingUnitDefID, mode)
 	-- Never replace: same unit
 	if existingUnitDefID == placingUnitDefID then
 		return false
@@ -419,35 +417,15 @@ local function canReplaceUnit(existingUnitDefID, placingUnitDefID, mode, modifie
 		return false
 	end
 
-	-- Mode-specific rules
-	if mode == MODE_AUTO_REPLACE_OFF then
-		if not modifierActive then
-			-- Mode 0, no modifier: Never replace
-			return false
-		else
-			-- Mode 0 + modifier: Keep simple for future expansion
-			-- For now, keep it off
-			return false
-		end
-	elseif mode == MODE_AUTO_REPLACE_ON then
-		if not modifierActive then
-			if evolvingNanoReplacement == true then
-				return true
-			end
-			-- Mode 2, no modifier: Replace economical buildings including nanos
-			return (ECONOMICAL_UNITDEF_IDS[existingUnitDefID] == true or
-				(getReclaimPriority(placingUnitDefID) or 0) < (getReclaimPriority(existingUnitDefID) or 0))
-		else
-			-- Mode 2 + modifier: Replace almost everything EXCEPT nanos
-			if NANO_DEFS[existingUnitDefID] then
-				return false
-			end
-			-- Replace all buildings that aren't shields/gates/nanos
-			return true
-		end
+	if mode ~= MODE_AUTO_REPLACE_ON then
+		return false
 	end
-
-	return false
+	if evolvingNanoReplacement == true then
+		return true
+	end
+	-- Replace economical buildings including nanos
+	return (ECONOMICAL_UNITDEF_IDS[existingUnitDefID] == true or
+		(getReclaimPriority(placingUnitDefID) or 0) < (getReclaimPriority(existingUnitDefID) or 0))
 end
 
 local function getPipelineSize(unitDefID)
@@ -549,7 +527,7 @@ local function clearAllVisualIndicators(builderID)
 	visualIndicators[builderID] = nil
 end
 
-local function findBlockersAtPosition(x, z, xsize, zsize, facing, builderID, placedUnitDefID, modifierActive)
+local function findBlockersAtPosition(x, z, xsize, zsize, facing, builderID, placedUnitDefID)
 	local blockers = {}
 	local areaX, areaZ =
 		(facing == 1 or facing == 3) and zsize * 4 or xsize * 4,
@@ -565,7 +543,7 @@ local function findBlockersAtPosition(x, z, xsize, zsize, facing, builderID, pla
 		if GetUnitTeam(uid) == GetMyTeamID() then
 			local unitDefID = GetUnitDefID(uid)
 
-			if canReplaceUnit(unitDefID, placedUnitDefID, mode, modifierActive) then
+			if canReplaceUnit(unitDefID, placedUnitDefID, mode) then
 				local ux, _, uz = GetUnitPosition(uid)
 				if ux then
 					-- Check actual footprint overlap using existing unit's size and facing
@@ -856,7 +834,7 @@ local function advanceBuild(pipeline, builderID, p, isReclaimEligible, currentFr
 	if not isReclaimEligible or (hasStarted and not shouldRetryReclaim(pipeline, p.order, currentFrame)) then
 		return false
 	end
-	local blockers = findBlockersAtPosition(bx, bz, p.xsize, p.zsize, p.facing, builderID, buildingDefIDBeingPlaced, p.modifierActive)
+	local blockers = findBlockersAtPosition(bx, bz, p.xsize, p.zsize, p.facing, builderID, buildingDefIDBeingPlaced)
 	if #blockers > 0 and giveReclaimOrdersFromNanos(blockers) > 0 then
 		if hasStarted then
 			pipeline.reclaimRetries[p.order] = (pipeline.reclaimRetries[p.order] or 0) + 1
@@ -1034,7 +1012,7 @@ function widget:CommandNotify(cmdID, cmdParams, cmdOptions)
 		return false
 	end
 	local blockers, buildingAreaX, buildingAreaZ =
-		findBlockersAtPosition(bx, bz, xsize, zsize, facing, assignedBuilderID, buildingDefID, F14_MODIFIER_ACTIVE)
+		findBlockersAtPosition(bx, bz, xsize, zsize, facing, assignedBuilderID, buildingDefID)
 	if #blockers == 0 then
 		return false
 	end
@@ -1048,16 +1026,9 @@ function widget:CommandNotify(cmdID, cmdParams, cmdOptions)
 		zsize = zsize,
 		facing = facing,
 		order = buildOrderCounter,
-		blockers = blockers,
-		modifierActive = F14_MODIFIER_ACTIVE -- the pass reclaims with the modifier of the placement
+		blockers = blockers
 	}
 	addVisualIndicator(assignedBuilderID, bx, bz, buildingAreaX, buildingAreaZ)
-
-	-- Reset F14 modifier after command is processed
-	if F14_MODIFIER_ACTIVE then
-		F14_MODIFIER_ACTIVE = false
-		Spring.Echo('Phoenix Engine Modifier: OFF (auto-reset)')
-	end
 
 	return true
 end
@@ -1129,9 +1100,17 @@ function widget:Initialize()
 		'p'
 	)
 	nanoCache.needsUpdate = true
+
+	-- For widgets that give build orders themselves: whether the replacement pipeline takes this one.
+	WG.PhoenixEngine = {
+		TakeBuild = function(cmdID, params, options)
+			return widget:CommandNotify(cmdID, params, options)
+		end
+	}
 end
 
 function widget:Shutdown()
+	WG.PhoenixEngine = nil
 	widgetHandler.actionHandler:RemoveAction(self, 'auto_replace', 'p')
 	builderPipelines, buildOrderCounter, AUTO_REPLACE_ENABLED = {}, 0, {}
 	visualIndicators = {}
@@ -1193,15 +1172,4 @@ function widget:DrawWorld()
 	gl.LineWidth(1)
 	gl.Color(1, 1, 1, 1)
 	gl.PopAttrib()
-end
-
-function widget:KeyPress(key, modifier, isRepeat)
-	if isRepeat then
-		return false
-	end
-	if key == KEYSYMS.F14 then
-		F14_MODIFIER_ACTIVE = not F14_MODIFIER_ACTIVE
-		Spring.Echo('Phoenix Engine Modifier: ', F14_MODIFIER_ACTIVE and 'ON' or 'OFF')
-		return true
-	end
 end

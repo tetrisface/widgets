@@ -213,7 +213,7 @@ end
 -- rules the pipeline depends on: an order reaches a unit a frame after it is given, a queued
 -- build order that is given a second time cancels the first (shift-click toggle), and a build
 -- order for a blocked position is dropped.
--- luacheck: globals widget VFS KEYSYMS CMD Spring UnitDefs UnitDefNames gl GL dofile print
+-- luacheck: globals widget VFS WG CMD Spring UnitDefs UnitDefNames gl GL dofile print
 local WIND, FUSION, BUILDER, TURRET, RADAR = 1, 2, 3, 4, 5
 local BUILDER_ID, TURRET_ID = 10, 11
 local RECLAIM_FRAMES, BUILD_FRAMES = 60, 200
@@ -232,12 +232,9 @@ for id, def in pairs(UnitDefs) do
 end
 CMD = {STOP = 0, INSERT = 1, RECLAIM = 90, OPT_SHIFT = 32}
 GL = {}
+WG = {}
 VFS = {
   Include = function(path)
-    if path:find('keysym') then
-      KEYSYMS = {F14 = 14}
-      return
-    end
     return dofile((path:gsub('^LuaUI/', '')))
   end
 }
@@ -495,22 +492,6 @@ do
   assertTrue(countOrangeBoxes(world, phoenix) == 0, 'No orange box should remain')
 
   print('  [PASS] Blocked replacements are dropped and the next one is built')
-end
-
--- Test 12: The modifier of a placement also holds for the reclaim that follows it.
-print('Test 12: A placement with the modifier replaces a building outside the economy')
-do
-  local world = newWorld()
-  addUnit(world, RADAR, 0, 0)
-  local phoenix = loadPhoenix(world)
-  phoenix:KeyPress(KEYSYMS.F14, nil, false)
-  placeFusion(phoenix, 0, 0)
-  run(world, phoenix, 1500)
-
-  assertTrue(hasFinished(world, FUSION, 0, 0), 'The replacement should be built')
-  assertTrue(countOrangeBoxes(world, phoenix) == 0, 'No orange box should remain')
-
-  print('  [PASS] The reclaim uses the modifier of the placement')
 end
 
 print('\n=== All tests passed! ===')
